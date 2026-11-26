@@ -1,3 +1,19 @@
+import { Module } from '@nestjs/common';
+import { MercadoPagoModule } from '../../mercadopago/mercadopago.module';
+import { MercadoPagoService } from '../../mercadopago/mercadopago.service';
+
+@Module({
+  providers: [
+    {
+      provide: MercadoPagoService,
+      useValue: {
+
+      },
+    },
+  ],
+  exports: [MercadoPagoService],
+})
+class TestMercadoPagoModule {}
 import { Test, TestingModule } from '@nestjs/testing';
 import { EventEmitter } from 'node:events';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
@@ -29,6 +45,8 @@ describe('ESP32 controller with the shared reader service', () => {
     module = await Test.createTestingModule({
       imports: [DatabaseModule, Esp32Module.forApi()],
     })
+      .overrideModule(MercadoPagoModule)
+      .useModule(TestMercadoPagoModule)
       .overrideProvider(DatabaseService)
       .useValue({ query: jest.fn() })
       .overrideProvider(SerialService)
@@ -174,6 +192,7 @@ describe('ESP32 controller with the shared reader service', () => {
     });
     jest.spyOn(reader, 'startInventory').mockImplementation(() => undefined);
     const reading = controller.readTag();
+    await jest.advanceTimersByTimeAsync(0);
     expect(events.at(-1)).toEqual(
       expect.objectContaining({
         data: expect.objectContaining({ busy: true, ready: false }),

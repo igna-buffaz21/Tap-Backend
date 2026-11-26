@@ -14,6 +14,7 @@ export interface CreateSaleItemRecord {
   quantity: number;
   unit_price: number;
   subtotal: number;
+  rfid_epcs?: string[];
 }
 
 type SaleItemRow = Omit<SaleItem, 'quantity' | 'unit_price' | 'subtotal'> & {
@@ -39,9 +40,10 @@ export class SaleItemsRepository {
             product_id,
             quantity,
             unit_price,
-            subtotal
+            subtotal,
+            rfid_epcs
           )
-          VALUES ($1, $2, $3, $4, $5)
+          VALUES ($1, $2, $3, $4, $5, $6)
           RETURNING *
         `,
         [
@@ -50,6 +52,7 @@ export class SaleItemsRepository {
           item.quantity,
           item.unit_price,
           item.subtotal,
+          item.rfid_epcs ?? null,
         ],
       );
 

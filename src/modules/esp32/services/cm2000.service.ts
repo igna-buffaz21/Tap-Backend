@@ -3,10 +3,14 @@ import {
   Injectable,
   OnModuleDestroy,
   ServiceUnavailableException,
+  Optional,
+  HttpException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Observable } from 'rxjs';
+import { Observable, Subscription } from 'rxjs';
+import type { User } from '../../users/entities/user.entity';
 import { CM2000, ESP32 } from '../types/esp32.constants';
 import type {
   AntennaPowers,
@@ -25,6 +29,7 @@ import type {
 import { SerialService } from './serial.service';
 import { DoorService } from './door.service';
 import { SensorService } from './sensor.service';
+import { MercadoPagoService } from '../../mercadopago/mercadopago.service';
 
 @Injectable()
 export class Cm2000Service implements OnModuleDestroy {
@@ -56,6 +61,12 @@ export class Cm2000Service implements OnModuleDestroy {
   private singleReadActive = false;
   private flowCancellation: AbortController | null = null;
   private connectionGeneration = 0;
+  private checkoutKey: string | null = null;
+  private checkoutSubscription: Subscription | null = null;
+  private checkoutStarting = false;
+  private checkoutFinishing = false;
+  private checkoutOrderId: string | null = null;
+  private checkoutUser: User | null = null;
 
   private readonly onData = (data: Buffer) => this.decode(data);
   private readonly onConnected = () => {
@@ -71,12 +82,18 @@ export class Cm2000Service implements OnModuleDestroy {
     this.pause?.abort();
     this.stopTemperatureMonitoring();
     this.responses.emit('failure', new Error('Conexión serial perdida.'));
+    if (this.checkoutKey && !this.flowCancellation)
+      void this.finishCheckout(
+        this.checkoutKey,
+        'Se perdió la conexión con el ESP32.',
+      );
   };
 
   constructor(
     private readonly serial: SerialService,
     private readonly door: DoorService,
     private readonly sensor: SensorService,
+    @Optional() private readonly mercadoPago?: MercadoPagoService,
   ) {
     serial.events.on('rfid', this.onData);
     serial.events.on('connected', this.onConnected);
@@ -86,6 +103,8 @@ export class Cm2000Service implements OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     this.destroyed = true;
+    this.checkoutSubscription?.unsubscribe();
+    this.checkoutSubscription = null;
     this.events.emit('destroyed');
     this.flowCancellation?.abort(new Error('El servicio está detenido.'));
     this.stopTemperatureMonitoring();
@@ -102,6 +121,10 @@ export class Cm2000Service implements OnModuleDestroy {
     portPath?: string,
     signal?: AbortSignal,
   ): Promise<SingleTagReadResult> {
+    if (this.checkoutKey || this.checkoutFinishing)
+      throw new ConflictException(
+        'Hay una compra esperando la liberación de la puerta.',
+      );
     if (
       this.singleReadActive ||
       this.flowCancellation !== null ||
@@ -216,6 +239,9 @@ export class Cm2000Service implements OnModuleDestroy {
 
   private get sensorStatus(): SensorStatus {
     const busy =
+      this.checkoutKey !== null ||
+      this.checkoutStarting ||
+      this.checkoutFinishing ||
       this.singleReadActive ||
       this.flowCancellation !== null ||
       this.isInventoryRunning ||
@@ -238,6 +264,9 @@ export class Cm2000Service implements OnModuleDestroy {
         previousStatus = serialized;
         subscriber.next({ type: 'sensor', data: status });
       };
+      const onCheckout = (
+        data: Extract<SensorStreamEvent, { type: 'checkout' }>['data'],
+      ) => subscriber.next({ type: 'checkout', data });
       const onFlow = (progress: RfidFlowProgress) =>
         subscriber.next({ type: 'flow', data: { stage: progress.stage } });
       const onFailure = () => {
@@ -253,6 +282,7 @@ export class Cm2000Service implements OnModuleDestroy {
       this.sensor.events.on('status', snapshot);
       this.events.on('availability', snapshot);
       this.events.on('flowProgress', onFlow);
+      this.events.on('checkout', onCheckout);
       this.events.on('destroyed', complete);
       this.serial.events.on('connected', snapshot);
       this.serial.events.on('disconnected', onFailure);
@@ -274,6 +304,7 @@ export class Cm2000Service implements OnModuleDestroy {
         this.sensor.events.off('status', snapshot);
         this.events.off('availability', snapshot);
         this.events.off('flowProgress', onFlow);
+        this.events.off('checkout', onCheckout);
         this.events.off('destroyed', complete);
         this.serial.events.off('connected', snapshot);
         this.serial.events.off('disconnected', onFailure);
@@ -286,6 +317,10 @@ export class Cm2000Service implements OnModuleDestroy {
     signal?: AbortSignal,
     options: RfidFlowOptions = {},
   ): Promise<RfidFlowResult> {
+    if (this.checkoutKey || this.checkoutFinishing)
+      throw new ConflictException(
+        'Hay una compra esperando la liberación de la puerta.',
+      );
     if (
       this.singleReadActive ||
       this.flowCancellation ||
@@ -298,6 +333,7 @@ export class Cm2000Service implements OnModuleDestroy {
     if (options.sensorTriggered) this.sensor.consumeDetection();
     const flow = new AbortController();
     this.flowCancellation = flow;
+    if (options.checkoutKey) this.checkoutKey = options.checkoutKey;
     this.events.emit('availability');
     const abort = () => flow.abort(signal?.reason);
     const transportFailed = () =>
@@ -354,6 +390,10 @@ export class Cm2000Service implements OnModuleDestroy {
       }
       readingUntil = 0;
       flow.signal.throwIfAborted();
+      if (options.checkoutKey) {
+        progress({ stage: 'awaitingPayment' });
+        return { epcs: [...epcs], total: epcs.size, door: 'closed' };
+      }
       progress({ stage: 'reopening', epcs: [...epcs] });
       await this.door.open();
       flow.signal.throwIfAborted();
@@ -361,6 +401,31 @@ export class Cm2000Service implements OnModuleDestroy {
       return { epcs: [...epcs], total: epcs.size, door: 'open' };
     } catch (error) {
       progress({ stage: 'failed' });
+      if (options.checkoutKey) {
+        try {
+          await this.door.open();
+          this.checkoutKey = null;
+          this.events.emit('checkout', {
+            stage: 'error',
+            message:
+              'Falló la lectura RFID. La operación fue cancelada y la puerta fue abierta.',
+            order_id: null,
+            door: 'open',
+          });
+        } catch {
+          this.events.emit('checkout', {
+            stage: 'error',
+            message:
+              'Falló la lectura y no se pudo confirmar la apertura de la puerta. Contactá al operador.',
+            order_id: null,
+            door: 'unknown',
+          });
+          this.checkoutKey = null;
+          throw new ServiceUnavailableException(
+            'Falló la lectura y no se pudo confirmar la apertura de la puerta. Contactá al operador.',
+          );
+        }
+      }
       throw new ServiceUnavailableException(
         error instanceof Error
           ? error.message
@@ -379,6 +444,170 @@ export class Cm2000Service implements OnModuleDestroy {
         this.events.emit('availability');
       }
     }
+  }
+
+  async runCheckout(
+    user: User,
+    keyValue: unknown,
+    operation: () => ReturnType<MercadoPagoService['createRfidCheckout']>,
+  ) {
+    const key = typeof keyValue === 'string' ? keyValue.toLowerCase() : null;
+    if (
+      this.checkoutStarting ||
+      this.checkoutFinishing ||
+      (this.checkoutKey && this.checkoutKey !== key)
+    ) {
+      throw new ConflictException('Hay otra compra en curso.');
+    }
+    if (
+      this.checkoutUser &&
+      (this.checkoutUser.authorization?.businessId !==
+        user.authorization?.businessId ||
+        this.checkoutUser.authorization?.userId !== user.authorization?.userId)
+    ) {
+      throw new ForbiddenException('La compra pertenece a otro usuario.');
+    }
+    this.checkoutStarting = true;
+    this.checkoutUser = user;
+    this.events.emit('availability');
+    try {
+      const result = await operation();
+      if (
+        key &&
+        this.checkoutKey === key &&
+        this.mercadoPago &&
+        !this.checkoutSubscription
+      ) {
+        this.checkoutOrderId = result.payment_order.id;
+        const stream = await this.mercadoPago.observeOrder(
+          result.payment_order.id,
+          user,
+        );
+        this.checkoutSubscription = stream.subscribe({
+          next: (event) => {
+            const data = event.data as {
+              status?: string;
+              checkout?: { success?: boolean; status?: string; error?: string };
+              message?: string;
+            };
+            if (event.type === 'payment' && data.checkout?.success) {
+              void this.finishCheckout(key);
+            } else if (
+              event.type === 'paymentError' ||
+              (event.type === 'payment' &&
+                (['failed', 'expired', 'canceled', 'refunded'].includes(
+                  data.status ?? '',
+                ) ||
+                  ['error', 'cancelled', 'refunded'].includes(
+                    data.checkout?.status ?? '',
+                  )))
+            ) {
+              void this.finishCheckout(
+                key,
+                data.checkout?.error ??
+                  data.message ??
+                  'El pago no se completó. La operación fue cancelada.',
+              );
+            }
+          },
+          error: () => {
+            void this.finishCheckout(
+              key,
+              'No se pudo seguir el estado del pago.',
+            );
+          },
+        });
+      }
+      return { ...result, door: this.door.state ?? 'unknown' };
+    } catch (error) {
+      if (key && this.checkoutKey === key) {
+        await this.finishCheckout(key, 'No se pudo completar la compra.');
+        throw new HttpException(
+          {
+            message:
+              this.door.state === 'open'
+                ? 'La compra fue cancelada y la puerta fue abierta.'
+                : 'La compra falló y no se pudo confirmar la apertura de la puerta. Contactá al operador.',
+            code: 'RFID_CHECKOUT_ERROR',
+            door: this.door.state ?? 'unknown',
+          },
+          error instanceof HttpException ? error.getStatus() : 503,
+        );
+      }
+      throw error;
+    } finally {
+      this.checkoutStarting = false;
+      if (!this.checkoutKey) this.checkoutUser = null;
+      this.events.emit('availability');
+    }
+  }
+
+  private async finishCheckout(key: string, message?: string): Promise<void> {
+    if (this.checkoutKey !== key || this.checkoutFinishing || this.destroyed)
+      return;
+    this.checkoutFinishing = true;
+    this.checkoutSubscription?.unsubscribe();
+    this.checkoutSubscription = null;
+    const orderId = this.checkoutOrderId;
+    if (message)
+      this.events.emit('checkout', {
+        stage: 'error',
+        message,
+        order_id: orderId,
+        door: this.door.state ?? 'unknown',
+      });
+    try {
+      const [cancel, opening] = await Promise.allSettled([
+        message && this.mercadoPago && this.checkoutUser
+          ? this.mercadoPago.cancelRfidCheckout(key, this.checkoutUser)
+          : Promise.resolve(),
+        this.openCheckoutDoor(key),
+      ]);
+      const opened = opening.status === 'fulfilled' && opening.value;
+      const failed = !!message || !opened || cancel.status === 'rejected';
+      this.events.emit('checkout', {
+        stage: failed ? 'error' : 'completed',
+        order_id: orderId,
+        door: opened ? 'open' : 'unknown',
+        message: !opened
+          ? 'No se pudo confirmar la apertura de la puerta. Contactá al operador.'
+          : cancel.status === 'rejected'
+            ? 'La puerta fue abierta, pero no se pudo confirmar la cancelación del pago. Contactá al operador.'
+            : (message ?? 'Compra completada. Puerta abierta.'),
+      });
+    } finally {
+      (this.checkoutSubscription as Subscription | null)?.unsubscribe();
+      this.checkoutSubscription = null;
+      this.checkoutKey = null;
+      this.checkoutOrderId = null;
+      this.checkoutUser = null;
+      this.checkoutFinishing = false;
+      this.events.emit('availability');
+    }
+  }
+
+  private async openCheckoutDoor(key: string): Promise<boolean> {
+    if (this.destroyed) return false;
+    if (!this.checkoutKey) return this.door.state === 'open';
+    if (
+      this.checkoutKey !== key ||
+      this.flowCancellation ||
+      this.singleReadActive
+    )
+      return false;
+    await this.ensureConnected();
+    await this.stopAllOperations();
+    if (
+      this.checkoutKey !== key ||
+      this.flowCancellation ||
+      this.singleReadActive ||
+      this.destroyed
+    )
+      return false;
+    this.events.emit('flowProgress', { stage: 'reopening', epcs: [] });
+    await this.door.open();
+    this.events.emit('flowProgress', { stage: 'completed' });
+    return true;
   }
 
   get isInventoryRunning(): boolean {

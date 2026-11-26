@@ -141,6 +141,7 @@ export class SalesRepository {
     businessId: number,
     createdByUserId: number,
     sale: CreateSaleRecord,
+    status: 'OPEN' | 'COMPLETED' = 'COMPLETED',
   ): Promise<Sale> {
     // Calculamos el subtotal desde los items que ya tienen el precio obtenido de product.
     const subtotal = this.roundCurrency(
@@ -163,7 +164,7 @@ export class SalesRepository {
             notes,
             created_by
           )
-          VALUES ($1, $2, $3, 'COMPLETED', $4, $5, $6, $7, $8)
+          VALUES ($1, $2, $3, $9, $4, $5, $6, $7, $8)
           RETURNING *
         `,
       [
@@ -175,6 +176,7 @@ export class SalesRepository {
         totalAmount,
         sale.notes,
         createdByUserId,
+        status,
       ],
     );
     // Convertimos la fila recién creada al formato que devuelve la API.
@@ -188,6 +190,45 @@ export class SalesRepository {
     );
 
     return created;
+  }
+
+  async lockForCheckout(
+    client: PoolClient,
+    businessId: number,
+    saleId: number,
+  ) {
+    const result = await client.query<SaleRow>(
+      'SELECT * FROM sale WHERE id=$1 AND business_id=$2 FOR UPDATE',
+      [saleId, businessId],
+    );
+    return result.rows[0]
+      ? this.getSaleWithItems(client, this.mapSale(result.rows[0]))
+      : null;
+  }
+
+  async setCheckoutStatus(
+    client: PoolClient,
+    businessId: number,
+    saleId: number,
+    status: 'COMPLETED' | 'CANCELLED',
+  ) {
+    await client.query(
+      'UPDATE sale SET status=$3, updated_at=NOW() WHERE id=$1 AND business_id=$2',
+      [saleId, businessId, status],
+    );
+  }
+
+  async hasMercadoPagoPayment(
+    client: PoolClient,
+    businessId: number,
+    saleId: number,
+  ) {
+    const result = await client.query(
+      `SELECT 1 FROM payment p JOIN sale s ON s.id=p.sale_id
+       WHERE s.id=$1 AND s.business_id=$2 AND p.mercadopago_order_id IS NOT NULL LIMIT 1`,
+      [saleId, businessId],
+    );
+    return result.rows.length > 0;
   }
 
   async findByIdForBusiness(
@@ -406,18 +447,22 @@ export class SalesRepository {
       id: number;
       sale_id: number;
       product_id: number;
+      product_name: string | null;
       quantity: number | string;
       unit_price: number | string;
       subtotal: number | string;
       created_at: Date;
     }>(
       `
-        SELECT *
-        FROM sale_item
-        WHERE sale_id = $1
-        ORDER BY id ASC
+        SELECT si.*, p.name AS product_name
+        FROM sale_item si
+        LEFT JOIN product p
+          ON p.id = si.product_id
+          AND p.business_id = $2
+        WHERE si.sale_id = $1
+        ORDER BY si.id ASC
       `,
-      [sale.id],
+      [sale.id, sale.business_id],
     );
 
     return {

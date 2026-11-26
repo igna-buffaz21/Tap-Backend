@@ -1,3 +1,4 @@
+import { SalesService } from '../../sales/sales.service';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { AuthorizationScopeService } from '../../auth/authorization-scope.service';
 import { User } from '../../users/entities/user.entity';
@@ -29,6 +30,7 @@ describe('Sale payments without cash or bookings', () => {
   const service = new PaymentsService(
     repository as unknown as PaymentsRepository,
     new AuthorizationScopeService(),
+    {} as SalesService,
   );
 
   beforeEach(() => {

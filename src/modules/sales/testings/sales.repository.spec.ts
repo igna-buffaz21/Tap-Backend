@@ -334,6 +334,7 @@ describe('SalesRepository stock transaction', () => {
             },
           ],
         })
+        .mockResolvedValueOnce({ rows: [] })
         .mockResolvedValueOnce({
           rows: [{ has_stock_movement: hasStockMovement }],
         })
@@ -346,7 +347,7 @@ describe('SalesRepository stock transaction', () => {
 
       expect(result.status).toBe('CANCELLED');
       expect(client.query).toHaveBeenNthCalledWith(
-        3,
+        4,
         expect.stringContaining('business_id = $1 AND branch_id = $2'),
         [1, 2, 'Venta #15'],
       );
@@ -371,7 +372,7 @@ describe('SalesRepository stock transaction', () => {
         8,
       );
       expect(client.query.mock.calls[0][0]).toContain('FOR UPDATE');
-      expect(client.query.mock.calls[3][0]).toContain("status = 'CANCELLED'");
+      expect(client.query.mock.calls[4][0]).toContain("status = 'CANCELLED'");
     },
   );
 });

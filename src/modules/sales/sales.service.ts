@@ -7,6 +7,8 @@ import {
 } from '@nestjs/common';
 import { AuthorizationScopeService } from '../auth/authorization-scope.service';
 import { User } from '../users/entities/user.entity';
+import type { PoolClient } from 'pg';
+import type { RfidProductFlowResult } from '../esp32/types/esp32.types';
 import { CreateSaleDto } from './dto/create-sale.dto';
 import {
   CreateSaleRecord,
@@ -39,6 +41,183 @@ export class SalesService {
     private readonly salesRepository: SalesRepository,
     private readonly authorizationScope: AuthorizationScopeService,
   ) {}
+
+  async validateRfidCheckoutBranch(branchId: unknown, user: User) {
+    const access = this.resolveSaleAccess(user);
+    if (
+      (typeof branchId !== 'number' && typeof branchId !== 'string') ||
+      !Number.isSafeInteger(Number(branchId))
+    )
+      throw new BadRequestException(
+        'branch_id must be a positive safe integer',
+      );
+    const id = this.parsePositiveInteger(branchId, 'branch_id');
+    await this.assertBranchBelongsToBusiness(id, access.businessId);
+    return id;
+  }
+
+  async quoteRfidCheckout(
+    branchId: number,
+    flow: RfidProductFlowResult,
+    user: User,
+  ) {
+    const access = this.resolveSaleAccess(user);
+    if (
+      !flow.products.length ||
+      flow.products.some(
+        ({ product }) => !product || product.status !== 'ACTIVE',
+      )
+    ) {
+      throw new BadRequestException(
+        'Every scanned RFID tag must identify an active product',
+      );
+    }
+    const byProduct = new Map<number, string[]>();
+    const seen = new Set<string>();
+    for (const { epc, product } of flow.products) {
+      if (!/^[a-f0-9]{24}$/i.test(epc) || seen.has(epc.toUpperCase()))
+        throw new BadRequestException('Invalid or repeated RFID tag');
+      seen.add(epc.toUpperCase());
+      const id = this.parsePositiveInteger(product!.id, 'product_id');
+      byProduct.set(id, [...(byProduct.get(id) ?? []), epc.toUpperCase()]);
+    }
+    const draft = this.normalizeCreateDto({
+      branch_id: branchId,
+      items: [...byProduct].map(([product_id, epcs]) => ({
+        product_id,
+        quantity: epcs.length,
+      })),
+    });
+    const products = await this.salesRepository.findProductsForSale(
+      [...byProduct.keys()],
+      access.businessId,
+    );
+    if (products.length !== byProduct.size)
+      throw new ForbiddenException('Products do not belong to business');
+    const quoted = this.applyProductPrices(draft, products);
+    quoted.items = quoted.items.map((item) => ({
+      ...item,
+      rfid_epcs: byProduct.get(item.product_id)!,
+    }));
+    const amount = quoted.items
+      .reduce((sum, item) => sum + item.subtotal, 0)
+      .toFixed(2);
+    if (Number(amount) <= 0 || Number(amount) > 9999999999.99)
+      throw new BadRequestException(
+        'RFID checkout total must be positive and within the payment limit',
+      );
+    return { sale: quoted, amount, userId: access.userId };
+  }
+
+  async createPendingCheckout(
+    client: PoolClient,
+    businessId: number,
+    userId: number,
+    sale: CreateSaleRecord,
+  ) {
+    const branch = await this.salesRepository.findBranchStockSettings(
+      client,
+      sale.branch_id,
+      businessId,
+    );
+    if (!branch) throw new NotFoundException('Branch not found');
+    if (branch.sales_stock_enabled) {
+      const stock = await this.salesRepository.validateStock(
+        client,
+        businessId,
+        sale.branch_id,
+        sale.items,
+      );
+      if (!stock.available)
+        throw new BadRequestException('Insufficient stock for RFID checkout');
+    }
+    return this.salesRepository.createInTransaction(
+      client,
+      businessId,
+      userId,
+      sale,
+      'OPEN',
+    );
+  }
+
+  async completePaidCheckout(
+    client: PoolClient,
+    businessId: number,
+    saleId: number,
+    amount: string,
+  ) {
+    const sale = await this.salesRepository.lockForCheckout(
+      client,
+      businessId,
+      saleId,
+    );
+    if (
+      !sale ||
+      sale.status !== 'OPEN' ||
+      sale.total_amount.toFixed(2) !== amount
+    ) {
+      throw new ConflictException('Paid checkout does not match an open sale');
+    }
+    const branch = await this.salesRepository.findBranchStockSettings(
+      client,
+      Number(sale.branch_id),
+      businessId,
+    );
+    if (!branch) throw new NotFoundException('Branch not found');
+    if (branch.sales_stock_enabled) {
+      const stock = await this.salesRepository.validateStock(
+        client,
+        businessId,
+        Number(sale.branch_id),
+        sale.items,
+      );
+      if (!stock.available)
+        throw new ConflictException(
+          'Payment accredited but stock is insufficient; checkout requires attention',
+        );
+      await this.salesRepository.applyStockMovement(
+        client,
+        businessId,
+        {
+          branch_id: Number(sale.branch_id),
+          type: 'OUT',
+          reason: 'SALE',
+          notes: `Venta #${sale.id}`,
+          items: sale.items.map((item) => ({
+            product_id: Number(item.product_id),
+            quantity: item.quantity,
+            unit_cost: null,
+          })),
+        },
+        Number(sale.created_by),
+      );
+    }
+    await this.salesRepository.setCheckoutStatus(
+      client,
+      businessId,
+      saleId,
+      'COMPLETED',
+    );
+  }
+
+  async cancelUnpaidCheckout(
+    client: PoolClient,
+    businessId: number,
+    saleId: number,
+  ) {
+    const sale = await this.salesRepository.lockForCheckout(
+      client,
+      businessId,
+      saleId,
+    );
+    if (sale?.status === 'OPEN')
+      await this.salesRepository.setCheckoutStatus(
+        client,
+        businessId,
+        saleId,
+        'CANCELLED',
+      );
+  }
 
   async createForBusiness(
     createSaleDto: CreateSaleDto,
@@ -232,6 +411,17 @@ export class SalesService {
       saleId,
       access.businessId,
       async (client, sale) => {
+        if (
+          await this.salesRepository.hasMercadoPagoPayment(
+            client,
+            access.businessId,
+            saleId,
+          )
+        ) {
+          throw new ConflictException(
+            'Cancel Mercado Pago checkout through its order endpoint',
+          );
+        }
         if (
           await this.salesRepository.hasSaleStockMovement(
             client,

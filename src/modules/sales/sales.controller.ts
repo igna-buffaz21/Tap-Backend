@@ -78,7 +78,11 @@ export class SalesController {
   }
 
   @Get(':id')
-  @ApiOperation({ summary: 'Obtener venta por id' })
+  @ApiOperation({
+    summary: 'Obtener venta por id',
+    description:
+      'Devuelve la venta con sus items, incluyendo product_id y product_name (nombre actual del producto).',
+  })
   @ApiParam({ name: 'id', example: 1 })
   findOne(
     @Param('id') id: string,

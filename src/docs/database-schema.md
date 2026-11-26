@@ -201,6 +201,7 @@ sale_item
   quantity          numeric(14,3) NOT NULL CHECK > 0
   unit_price        numeric(14,4) NOT NULL CHECK >= 0
   subtotal          numeric(14,2) NOT NULL CHECK >= 0
+  rfid_epcs         text[] NULL
   created_at        timestamptz DEFAULT now()
 
   -- Detalle de productos vendidos.
@@ -210,6 +211,7 @@ sale_item
 payment
   id                bigint PK
   sale_id           bigint FK -> sale(id)
+  mercadopago_order_id uuid UNIQUE NULL FK -> mercadopago_orders(id)
   amount            numeric(14,2) NOT NULL CHECK >= 0
   status            varchar(30) DEFAULT 'PENDING'
                     CHECK IN (
@@ -223,3 +225,31 @@ payment
   updated_at        timestamptz DEFAULT now()
 
   -- Una venta puede tener múltiples pagos.
+
+
+mercadopago_orders
+  id                       uuid PK DEFAULT gen_random_uuid()
+  business_id              bigint NOT NULL FK -> business(id)
+  mercado_pago_order_id     varchar(100) UNIQUE NULL
+  mercado_pago_payment_id   varchar(100) UNIQUE NULL
+  external_reference       varchar(64) NOT NULL UNIQUE
+  idempotency_key          uuid NOT NULL UNIQUE
+  cancel_idempotency_key   uuid UNIQUE NULL
+  requested_amount         numeric(14,2) NOT NULL CHECK > 0
+  accredited_amount        numeric(14,2) NOT NULL DEFAULT 0 CHECK >= 0
+  currency                 char(3) NOT NULL DEFAULT 'ARS'
+  status                   varchar(50) NOT NULL DEFAULT 'pending_creation'
+  status_detail            varchar(100) NULL
+  payment_method           varchar(100) NULL
+  qr_data                  text NULL
+  expires_at               timestamptz NULL
+  accredited_at            timestamptz NULL
+  provider_updated_at      timestamptz NULL
+  created_at               timestamptz NOT NULL DEFAULT now()
+  updated_at               timestamptz NOT NULL DEFAULT now()
+
+  INDEX (business_id)
+
+  -- Operaciones independientes con Mercado Pago. Migración 006.
+  -- payment.mercadopago_order_id relaciona el checkout RFID desde migración 007.
+  -- No guarda imágenes Base64.

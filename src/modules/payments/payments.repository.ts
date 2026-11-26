@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { DatabaseService } from '../../database/database.service';
 import { Payment } from './entities/payment.entity';
+import type { RfidCheckout } from './types/rfid-checkout.types';
 
 export interface PaymentAccessFilter {
   allowedBranchIds?: number[];
@@ -18,6 +19,7 @@ export interface PaymentTarget {
 export interface PaymentTargetSummary {
   total_price: number;
   status: string;
+  has_mercadopago_order?: boolean;
 }
 export interface PaymentRecord extends PaymentTarget {
   amount: number;
@@ -37,6 +39,78 @@ const PAYMENT_SELECT = `SELECT p.* FROM payment p INNER JOIN sale s ON s.id = p.
 @Injectable()
 export class PaymentsRepository {
   constructor(private readonly databaseService: DatabaseService) {}
+
+  async findRfidCheckout(
+    businessId: number,
+    orderId: string,
+    client?: PoolClient,
+  ): Promise<RfidCheckout | null> {
+    const executor: Pick<DatabaseService, 'query'> =
+      client ?? this.databaseService;
+    const result = await executor.query<RfidCheckout>(
+      `SELECT p.id AS payment_id, s.id AS sale_id, s.branch_id, s.created_by,
+         s.status AS sale_status, p.status AS payment_status, p.amount::text AS amount
+       FROM payment p JOIN sale s ON s.id=p.sale_id
+       WHERE s.business_id=$1 AND p.mercadopago_order_id=$2
+       ${client ? 'FOR UPDATE OF p, s' : ''}`,
+      [businessId, orderId],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    const items = await executor.query<RfidCheckout['items'][number]>(
+      `SELECT si.product_id, si.quantity, si.unit_price, si.subtotal, si.rfid_epcs, to_jsonb(pr) AS product
+       FROM sale_item si JOIN product pr ON pr.id=si.product_id AND pr.business_id=$2
+       WHERE si.sale_id=$1 ORDER BY si.id`,
+      [row.sale_id, businessId],
+    );
+    return {
+      ...row,
+      payment_id: Number(row.payment_id),
+      sale_id: Number(row.sale_id),
+      branch_id: Number(row.branch_id),
+      created_by: Number(row.created_by),
+      items: items.rows.map((item) => ({
+        ...item,
+        product_id: Number(item.product_id),
+        quantity: Number(item.quantity),
+        unit_price: Number(item.unit_price),
+        subtotal: Number(item.subtotal),
+        rfid_epcs: item.rfid_epcs ?? [],
+        product: { ...item.product, sale_price: Number(item.unit_price) },
+      })),
+    };
+  }
+
+  async createRfidPayment(
+    client: PoolClient,
+    businessId: number,
+    saleId: number,
+    orderId: string,
+  ) {
+    const result = await client.query(
+      `INSERT INTO payment (sale_id, amount, status, mercadopago_order_id)
+       SELECT s.id, o.requested_amount, 'PENDING', o.id FROM sale s
+       JOIN mercadopago_orders o ON o.business_id=s.business_id
+       WHERE s.id=$1 AND s.business_id=$2 AND o.id=$3 AND s.status='OPEN'
+         AND s.total_amount=o.requested_amount RETURNING id`,
+      [saleId, businessId, orderId],
+    );
+    if (!result.rows[0])
+      throw new Error('Could not attach payment to checkout');
+  }
+
+  async setProviderPaymentStatus(
+    client: PoolClient,
+    businessId: number,
+    orderId: string,
+    status: string,
+  ) {
+    await client.query(
+      `UPDATE payment p SET status=$3, updated_at=NOW() FROM sale s
+       WHERE p.sale_id=s.id AND s.business_id=$1 AND p.mercadopago_order_id=$2`,
+      [businessId, orderId, status],
+    );
+  }
 
   withTransaction<T>(
     access: PaymentAccess,
@@ -114,7 +188,9 @@ export class PaymentsRepository {
     values.push(target.sale_id);
     conditions.push('s.id = $' + values.length);
     const result = await client.query<PaymentTargetSummary>(
-      'SELECT s.total_amount AS total_price, s.status FROM sale s WHERE ' +
+      `SELECT s.total_amount AS total_price, s.status,
+       EXISTS (SELECT 1 FROM payment mp WHERE mp.sale_id=s.id AND mp.mercadopago_order_id IS NOT NULL) AS has_mercadopago_order
+       FROM sale s WHERE ` +
         conditions.join(' AND ') +
         ' FOR UPDATE OF s',
       values,

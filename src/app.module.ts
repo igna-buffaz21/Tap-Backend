@@ -19,6 +19,7 @@ import { StockMovementsModule } from './modules/stock-movements/stock-movements.
 import { SalesModule } from './modules/sales/sales.module';
 import { UsersModule } from './modules/users/users.module';
 import { Esp32Module } from './modules/esp32/esp32.module';
+import { MercadoPagoModule } from './modules/mercadopago/mercadopago.module';
 
 @Module({
   imports: [
@@ -47,6 +48,7 @@ import { Esp32Module } from './modules/esp32/esp32.module';
     StockMovementsModule,
     SalesModule,
     PaymentsModule,
+    MercadoPagoModule,
     Esp32Module.forApi(),
   ],
   controllers: [AppController],

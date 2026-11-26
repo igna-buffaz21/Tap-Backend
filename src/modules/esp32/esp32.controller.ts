@@ -1,5 +1,7 @@
 import {
   Controller,
+  Body,
+  Headers,
   Get,
   Header,
   HttpCode,
@@ -16,16 +18,16 @@ import {
   ApiOperation,
   ApiServiceUnavailableResponse,
   ApiTags,
+  ApiHeader,
+  ApiBody,
 } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { User } from '../users/entities/user.entity';
 import { ProductIdentificationsService } from '../product-identifications/product-identifications.service';
 import { Cm2000Service } from './services/cm2000.service';
-import type {
-  RfidProductFlowResult,
-  SensorStatus,
-  SingleTagReadResult,
-} from './types/esp32.types';
+import { MercadoPagoService } from '../mercadopago/mercadopago.service';
+import { RunRfidCheckoutDto } from './types/dto/run-rfid-checkout.dto';
+import type { SensorStatus, SingleTagReadResult } from './types/esp32.types';
 
 @ApiTags('esp32')
 @ApiBearerAuth()
@@ -34,6 +36,7 @@ export class Esp32Controller {
   constructor(
     private readonly reader: Cm2000Service,
     private readonly productIdentifications: ProductIdentificationsService,
+    private readonly mercadoPago: MercadoPagoService,
   ) {}
 
   @Get('sensor')
@@ -80,17 +83,23 @@ export class Esp32Controller {
   }
 
   @Post('run-flow')
+  @ApiBody({ type: RunRfidCheckoutDto })
+  @ApiHeader({
+    name: 'X-Idempotency-Key',
+    required: true,
+    description: 'UUID estable por compra RFID. Reutilizar al reintentar.',
+  })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Ejecutar el flujo de puerta y lectura RFID',
     description:
-      'Requiere una nueva detección del sensor estable durante al menos 1 segundo (evento SSE sensor con ready=true). Abre la puerta, espera 3 segundos y la cierra, lee EPC únicos durante 5 segundos en ANT4 y vuelve a abrirla. Busca los productos por los 8 caracteres de producto de cada EPC dentro del negocio autenticado. Devuelve una entrada por EPC y product=null si no hay coincidencia o el formato es inválido. Cada detección se procesa una sola vez; debe retirarse el objeto para habilitar otra. No registra ventas.',
+      'Requiere branch_id y X-Idempotency-Key. Ejecuta la lectura RFID y valida todos los productos del negocio. Guarda una venta OPEN y pago PENDING, crea la orden QR y devuelve payment_order.qr_data para renderizar en el frontend. La puerta queda cerrada al terminar la lectura; la acreditación completa venta, pago y stock de forma transaccional y luego abre la puerta. Ante error se cancela el flujo, se intenta abrir y se informa por SSE sensor/events. Repetir la misma clave recupera el checkout existente sin volver a mover la puerta.',
   })
   @ApiOkResponse({
     description: 'Flujo finalizado y apertura final confirmada por ACK.',
     schema: {
       type: 'object',
-      required: ['products', 'total', 'door'],
+      required: ['products', 'total', 'door', 'payment_order'],
       properties: {
         products: {
           type: 'array',
@@ -110,7 +119,13 @@ export class Esp32Controller {
           },
         },
         total: { type: 'integer', example: 1 },
-        door: { type: 'string', enum: ['open'] },
+        door: { type: 'string', enum: ['open', 'closed'] },
+        payment_order: {
+          type: 'object',
+          additionalProperties: true,
+          description:
+            'Orden local de Mercado Pago con qr_data y checkout.success. Consultar GET /mercadopago/orders/:id hasta confirmar el resultado.',
+        },
       },
     },
   })
@@ -121,10 +136,27 @@ export class Esp32Controller {
     description:
       'No se pudo completar el flujo o confirmar una operación del hardware.',
   })
-  runFlow(@CurrentUser() currentUser: User): Promise<RfidProductFlowResult> {
-    return this.productIdentifications.resolveRfidFlowForBusiness(
-      currentUser,
-      () => this.reader.runFlow(undefined, { sensorTriggered: true }),
+  runFlow(
+    @CurrentUser() currentUser: User,
+    @Body() dto?: RunRfidCheckoutDto,
+    @Headers('x-idempotency-key') key?: unknown,
+  ) {
+    return this.reader.runCheckout(currentUser, key, () =>
+      this.mercadoPago.createRfidCheckout(
+        currentUser,
+        dto?.branch_id,
+        key,
+        () =>
+          this.productIdentifications.resolveRfidFlowForBusiness(
+            currentUser,
+            () =>
+              this.reader.runFlow(undefined, {
+                sensorTriggered: true,
+                checkoutKey:
+                  typeof key === 'string' ? key.toLowerCase() : undefined,
+              }),
+          ),
+      ),
     );
   }
 

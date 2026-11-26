@@ -17,13 +17,203 @@ import type {
 } from './payments.repository';
 import { Payment } from './entities/payment.entity';
 import type { PoolClient } from 'pg';
+import { SalesService } from '../sales/sales.service';
+import type { CreateSaleRecord } from '../sales/sales.repository';
+import type { MercadoPagoOrder } from '../mercadopago/types/mercadopago.types';
 
 @Injectable()
 export class PaymentsService {
   constructor(
     private readonly repository: PaymentsRepository,
     private readonly authorizationScope: AuthorizationScopeService,
+    private readonly sales: SalesService,
   ) {}
+
+  getRfidCheckout(businessId: number, orderId: string) {
+    return this.repository.findRfidCheckout(businessId, orderId);
+  }
+
+  async prepareRfidCheckout(
+    client: PoolClient,
+    order: MercadoPagoOrder,
+    sale: CreateSaleRecord,
+    userId: number,
+    allowCreate: boolean,
+  ) {
+    const existing = await this.repository.findRfidCheckout(
+      Number(order.business_id),
+      order.id,
+      client,
+    );
+    if (existing) {
+      const originalItems = existing.items
+        .map((item) => [
+          item.product_id,
+          item.quantity,
+          item.unit_price,
+          [...item.rfid_epcs].sort(),
+        ])
+        .sort();
+      const requestedItems = sale.items
+        .map((item) => [
+          item.product_id,
+          item.quantity,
+          item.unit_price,
+          [...(item.rfid_epcs ?? [])].sort(),
+        ])
+        .sort();
+      if (
+        existing.branch_id !== sale.branch_id ||
+        existing.created_by !== userId ||
+        JSON.stringify(originalItems) !== JSON.stringify(requestedItems)
+      )
+        throw new ConflictException(
+          'Checkout already belongs to another branch or user',
+        );
+      return;
+    }
+    if (!allowCreate)
+      throw new ConflictException('Key is already used by a standalone order');
+    const pending = await this.sales.createPendingCheckout(
+      client,
+      Number(order.business_id),
+      userId,
+      sale,
+    );
+    await this.repository.createRfidPayment(
+      client,
+      Number(order.business_id),
+      pending.id,
+      order.id,
+    );
+  }
+
+  async reconcileMercadoPago(client: PoolClient, order: MercadoPagoOrder) {
+    const businessId = Number(order.business_id);
+    const checkout = await this.repository.findRfidCheckout(
+      businessId,
+      order.id,
+      client,
+    );
+    if (!checkout) return;
+    if (checkout.amount !== order.requested_amount)
+      throw new ConflictException(
+        'Checkout amount does not match provider order',
+      );
+    if (order.status === 'processed' && order.status_detail === 'accredited') {
+      if (order.accredited_amount !== checkout.amount)
+        throw new ConflictException('Payment amount does not match checkout');
+      if (
+        checkout.payment_status === 'COMPLETED' ||
+        checkout.payment_status === 'REFUNDED'
+      )
+        return;
+      if (
+        checkout.payment_status !== 'PENDING' ||
+        checkout.sale_status !== 'OPEN'
+      ) {
+        await this.repository.setProviderPaymentStatus(
+          client,
+          businessId,
+          order.id,
+          'COMPLETED',
+        );
+        return;
+      }
+      await this.sales.completePaidCheckout(
+        client,
+        businessId,
+        checkout.sale_id,
+        checkout.amount,
+      );
+      await this.repository.setProviderPaymentStatus(
+        client,
+        businessId,
+        order.id,
+        'COMPLETED',
+      );
+    } else if (
+      ['canceled', 'expired', 'failed'].includes(order.status) &&
+      checkout.payment_status === 'PENDING'
+    ) {
+      await this.sales.cancelUnpaidCheckout(
+        client,
+        businessId,
+        checkout.sale_id,
+      );
+      await this.repository.setProviderPaymentStatus(
+        client,
+        businessId,
+        order.id,
+        order.status === 'failed' ? 'FAILED' : 'CANCELLED',
+      );
+    } else if (
+      order.status === 'refunded' &&
+      checkout.payment_status === 'COMPLETED'
+    ) {
+      await this.repository.setProviderPaymentStatus(
+        client,
+        businessId,
+        order.id,
+        'REFUNDED',
+      );
+    }
+  }
+
+  async abortRfidCheckout(client: PoolClient, order: MercadoPagoOrder) {
+    const businessId = Number(order.business_id);
+    const checkout = await this.repository.findRfidCheckout(
+      businessId,
+      order.id,
+      client,
+    );
+    if (!checkout) return;
+    if (
+      order.status === 'refunded' &&
+      checkout.payment_status === 'COMPLETED'
+    ) {
+      await this.repository.setProviderPaymentStatus(
+        client,
+        businessId,
+        order.id,
+        'REFUNDED',
+      );
+    } else if (
+      order.status === 'processed' &&
+      order.status_detail === 'accredited' &&
+      order.accredited_amount === checkout.amount
+    ) {
+      // Record the received money while cancelling unfulfilled sales.
+      if (checkout.sale_status === 'OPEN')
+        await this.sales.cancelUnpaidCheckout(
+          client,
+          businessId,
+          checkout.sale_id,
+        );
+      if (
+        checkout.payment_status !== 'COMPLETED' &&
+        checkout.payment_status !== 'REFUNDED'
+      )
+        await this.repository.setProviderPaymentStatus(
+          client,
+          businessId,
+          order.id,
+          'COMPLETED',
+        );
+    } else if (checkout.payment_status === 'PENDING') {
+      await this.sales.cancelUnpaidCheckout(
+        client,
+        businessId,
+        checkout.sale_id,
+      );
+      await this.repository.setProviderPaymentStatus(
+        client,
+        businessId,
+        order.id,
+        'CANCELLED',
+      );
+    }
+  }
 
   async createForBusiness(dto: CreatePaymentDto, user: User) {
     return this.createPayment(dto, user);
@@ -110,6 +300,10 @@ export class PaymentsService {
       // Primero se bloquea el dueño, igual que en creación/completado, para serializar el saldo.
       const payment = await tx.findPayment(paymentId);
       if (!payment) throw new NotFoundException('Payment not found');
+      if (payment.mercadopago_order_id)
+        throw new ConflictException(
+          'Manage this payment through its Mercado Pago order',
+        );
       if (payment.sale_id !== target.sale_id)
         throw new ConflictException('Payment target changed');
       if (payment.status !== 'PENDING') {
@@ -139,6 +333,10 @@ export class PaymentsService {
     return this.repository.withTransaction(access, async (tx) => {
       const payment = await tx.findPayment(paymentId);
       if (!payment) throw new NotFoundException('Payment not found');
+      if (payment.mercadopago_order_id)
+        throw new ConflictException(
+          'Mercado Pago payments cannot be deleted manually',
+        );
       if (!['PENDING', 'CANCELLED'].includes(payment.status)) {
         throw new ConflictException(
           'Registered payments cannot be deleted; registered payments are immutable',
@@ -176,6 +374,10 @@ export class PaymentsService {
       throw new ConflictException(
         'Cannot register payments for a cancelled sale',
       );
+    if (summary.has_mercadopago_order)
+      throw new ConflictException(
+        'Manage this payment through its Mercado Pago order',
+      );
     return summary;
   }
 
@@ -185,6 +387,7 @@ export class PaymentsService {
       saleId: payment.sale_id,
       amount: Number(payment.amount),
       status: payment.status,
+      mercadopagoOrderId: payment.mercadopago_order_id ?? null,
       paymentCreatedAt: payment.created_at,
       saleTotalAmount: total,
       salePaidAmount: paid,

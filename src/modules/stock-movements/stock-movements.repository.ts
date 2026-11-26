@@ -31,7 +31,7 @@ type StockMovementRow = Omit<
   'quantity' | 'unit_cost' | 'previous_quantity' | 'new_quantity'
 > & {
   quantity: number | string;
-  unit_cost: number | string | null;
+  unit_price: number | string | null;
   previous_quantity: number | string;
   new_quantity: number | string;
 };
@@ -466,7 +466,7 @@ export class StockMovementsRepository {
           minimum_quantity
         )
         VALUES ($1, $2, $3, $4, 0)
-        ON CONFLICT (branch_id, product_id) DO NOTHING
+        ON CONFLICT (business_id, branch_id, product_id) DO NOTHING
         RETURNING id, quantity
       `,
       [businessId, branchId, productId, quantity],
@@ -544,7 +544,7 @@ export class StockMovementsRepository {
             product_id,
             type,
             quantity,
-            unit_cost,
+            unit_price,
             previous_quantity,
             new_quantity,
             reason,
@@ -602,7 +602,7 @@ export class StockMovementsRepository {
       product_id: row.product_id,
       type: row.type,
       quantity: Number(row.quantity),
-      unit_cost: row.unit_cost === null ? null : Number(row.unit_cost),
+      unit_cost: row.unit_price === null ? null : Number(row.unit_price),
       previous_quantity: Number(row.previous_quantity),
       new_quantity: Number(row.new_quantity),
       reason: row.reason,

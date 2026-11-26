@@ -40,12 +40,13 @@ export interface SingleTagReadResult {
 export interface RfidFlowResult {
   epcs: string[];
   total: number;
-  door: 'open';
+  door: 'open' | 'closed';
 }
 
 export interface RfidFlowOptions {
   requireClear?: boolean;
   sensorTriggered?: boolean;
+  checkoutKey?: string;
 }
 
 export interface SensorStatus {
@@ -58,6 +59,15 @@ export interface SensorStatus {
 export type SensorStreamEvent =
   | { type: 'sensor'; data: SensorStatus }
   | { type: 'flow'; data: { stage: RfidFlowProgress['stage'] } }
+  | {
+      type: 'checkout';
+      data: {
+        stage: 'completed' | 'error';
+        message: string;
+        order_id: string | null;
+        door: 'open' | 'closed' | 'unknown';
+      };
+    }
   | { type: 'heartbeat'; data: Record<string, never> }
   | { type: 'hardwareError'; data: { message: string } };
 
@@ -75,6 +85,7 @@ export type RfidFlowProgress =
         | 'holding'
         | 'closing'
         | 'reading'
+        | 'awaitingPayment'
         | 'completed'
         | 'failed';
     }

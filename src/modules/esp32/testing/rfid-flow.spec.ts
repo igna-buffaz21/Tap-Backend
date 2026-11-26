@@ -1,3 +1,6 @@
+import { Subject } from 'rxjs';
+import type { MessageEvent } from '@nestjs/common';
+import { MercadoPagoService } from '../../mercadopago/mercadopago.service';
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -38,7 +41,14 @@ describe('RFID flow endpoint', () => {
   const identifications = new ProductIdentificationsService(
     repository as unknown as ProductIdentificationsRepository,
   );
-  const controller = new Esp32Controller(reader, identifications);
+  const controller = new Esp32Controller(reader, identifications, {
+    createRfidCheckout: (
+      _user: unknown,
+      _branch: unknown,
+      _key: unknown,
+      scan: () => Promise<unknown>,
+    ) => scan(),
+  } as unknown as MercadoPagoService);
   const user = { authorization: { businessId: 7 } } as User;
   const product = { id: '12', business_id: '7', name: 'Café' };
   const tag = { epc: 'CAFE00000001000000000002', antenna: 4, rssiRaw: 100 };
@@ -54,6 +64,10 @@ describe('RFID flow endpoint', () => {
   beforeEach(async () => {
     jest.useFakeTimers();
     jest.resetAllMocks();
+    Reflect.get(reader, 'checkoutSubscription')?.unsubscribe();
+    Reflect.set(reader, 'checkoutSubscription', null);
+    Reflect.set(reader, 'mercadoPago', undefined);
+    Reflect.set(reader, 'checkoutKey', null);
     serial.events.removeAllListeners();
     reader.events.removeAllListeners();
     serial.isConnected = true;
@@ -132,6 +146,131 @@ describe('RFID flow endpoint', () => {
     expect(reader.events.listenerCount('tag')).toBe(0);
     expect(serial.events.eventNames()).toEqual([]);
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the checkout door closed after reading and blocks another flow or tag registration', async () => {
+    const finished = reader.runFlow(undefined, {
+      sensorTriggered: true,
+      checkoutKey: '22222222-2222-4222-8222-222222222222',
+    });
+    await jest.advanceTimersByTimeAsync(8500);
+    await expect(finished).resolves.toMatchObject({ door: 'closed' });
+    expect(door.open).toHaveBeenCalledTimes(1);
+    expect(door.close).toHaveBeenCalledTimes(1);
+    await expect(reader.readSingleTag()).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    await expect(reader.runFlow()).rejects.toBeInstanceOf(ConflictException);
+    await expect(controller.getSensorStatus()).resolves.toMatchObject({
+      busy: true,
+      ready: false,
+    });
+  });
+
+  it('opens the checkout door on a reading error and returns an error to the interface', async () => {
+    reader.inventory.mockRejectedValueOnce(new Error('Falló la lectura RFID'));
+    const assertion = expect(
+      controller.runFlow(
+        user,
+        { branch_id: 2 },
+        '22222222-2222-4222-8222-222222222222',
+      ),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await jest.advanceTimersByTimeAsync(4000);
+    await assertion;
+    expect(door.close).toHaveBeenCalledTimes(1);
+    expect(door.open).toHaveBeenCalledTimes(2);
+    await expect(controller.getSensorStatus()).resolves.toMatchObject({
+      busy: false,
+    });
+  });
+
+  it.each(['accredited', 'failed', 'expired', 'stream error'])(
+    'finishes a checkout on %s, opens once and reports its result',
+    async (state) => {
+      const updates = new Subject<MessageEvent>();
+      const mp = {
+        observeOrder: jest.fn().mockResolvedValue(updates),
+        cancelRfidCheckout: jest.fn().mockResolvedValue(undefined),
+      };
+      Reflect.set(reader, 'mercadoPago', mp);
+      const front = jest.fn();
+      reader.events.on('checkout', front);
+      const key = '22222222-2222-4222-8222-222222222222';
+      const finished = reader.runCheckout(user, key, async () => {
+        await reader.runFlow(undefined, {
+          sensorTriggered: true,
+          checkoutKey: key,
+        });
+        return {
+          products: [],
+          total: 1,
+          payment_order: { id: 'local-order' },
+        } as Awaited<ReturnType<MercadoPagoService['createRfidCheckout']>>;
+      });
+      await jest.advanceTimersByTimeAsync(8500);
+      await finished;
+      expect(door.open).toHaveBeenCalledTimes(1);
+      updates.next({
+        type: 'payment',
+        data: { status: 'created', checkout: { success: false } },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(door.open).toHaveBeenCalledTimes(1);
+      if (state === 'stream error') updates.error(new Error('connection lost'));
+      else
+        updates.next({
+          type: 'payment',
+          data: {
+            status: state === 'accredited' ? 'processed' : state,
+            checkout: { success: state === 'accredited' },
+          },
+        });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(door.open).toHaveBeenCalledTimes(2);
+      expect(front).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stage: state === 'accredited' ? 'completed' : 'error',
+          door: 'open',
+          order_id: 'local-order',
+          message: expect.any(String),
+        }),
+      );
+      expect(mp.cancelRfidCheckout).toHaveBeenCalledTimes(
+        state === 'accredited' ? 0 : 1,
+      );
+      expect(Reflect.get(reader, 'checkoutKey')).toBeNull();
+      updates.next({ type: 'payment', data: { checkout: { success: true } } });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(door.open).toHaveBeenCalledTimes(2);
+      expect(updates.observed).toBe(false);
+    },
+  );
+
+  it('cancels and opens if preparing the order fails after reading', async () => {
+    const mp = { cancelRfidCheckout: jest.fn().mockResolvedValue(undefined) };
+    Reflect.set(reader, 'mercadoPago', mp);
+    const front = jest.fn();
+    reader.events.on('checkout', front);
+    const key = '22222222-2222-4222-8222-222222222222';
+    const result = reader.runCheckout(user, key, async () => {
+      await reader.runFlow(undefined, {
+        sensorTriggered: true,
+        checkoutKey: key,
+      });
+      throw new Error('Cannot create order');
+    });
+    const assertion = expect(result).rejects.toMatchObject({
+      response: { code: 'RFID_CHECKOUT_ERROR', door: 'open' },
+    });
+    await jest.advanceTimersByTimeAsync(8500);
+    await assertion;
+    expect(mp.cancelRfidCheckout).toHaveBeenCalledWith(key, user);
+    expect(door.open).toHaveBeenCalledTimes(2);
+    expect(front).toHaveBeenLastCalledWith(
+      expect.objectContaining({ stage: 'error', door: 'open' }),
+    );
+    expect(Reflect.get(reader, 'checkoutKey')).toBeNull();
   });
 
   it('reports detection readiness and rejects a flow until the full stable second', async () => {
