@@ -8,6 +8,7 @@ import {
   HttpStatus,
   Post,
   Sse,
+  ValidationPipe,
 } from '@nestjs/common';
 import type { MessageEvent } from '@nestjs/common';
 import type { Observable } from 'rxjs';
@@ -20,6 +21,7 @@ import {
   ApiTags,
   ApiHeader,
   ApiBody,
+  ApiBadRequestResponse,
 } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { User } from '../users/entities/user.entity';
@@ -27,6 +29,7 @@ import { ProductIdentificationsService } from '../product-identifications/produc
 import { Cm2000Service } from './services/cm2000.service';
 import { MercadoPagoService } from '../mercadopago/mercadopago.service';
 import { RunRfidCheckoutDto } from './types/dto/run-rfid-checkout.dto';
+import { SetDoorStateDto } from './types/dto/set-door-state.dto';
 import type { SensorStatus, SingleTagReadResult } from './types/esp32.types';
 
 @ApiTags('esp32')
@@ -38,6 +41,36 @@ export class Esp32Controller {
     private readonly productIdentifications: ProductIdentificationsService,
     private readonly mercadoPago: MercadoPagoService,
   ) {}
+
+  @Post('door')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Abrir o cerrar manualmente la puerta',
+    description:
+      'Usa el único ESP32 conectado por USB, sin IDs de negocio, sucursal o dispositivo. Requiere autenticación, espera el ACK del ESP32 y rechaza operaciones durante lecturas o compras en curso. El ACK confirma la orden, no la posición física de la puerta.',
+  })
+  @ApiBody({ type: SetDoorStateDto })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      required: ['door'],
+      properties: { door: { type: 'string', enum: ['open', 'closed'] } },
+    },
+  })
+  @ApiBadRequestResponse({ description: 'state debe ser open o closed.' })
+  @ApiConflictResponse({
+    description: 'El dispositivo está ocupado o hay una compra en curso.',
+  })
+  @ApiServiceUnavailableResponse({
+    description:
+      'No se pudo conectar al dispositivo o no se recibió su confirmación.',
+  })
+  setDoorState(
+    @Body(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true }))
+    dto: SetDoorStateDto,
+  ) {
+    return this.reader.setDoorState(dto.state);
+  }
 
   @Get('sensor')
   @Header('Cache-Control', 'no-store')

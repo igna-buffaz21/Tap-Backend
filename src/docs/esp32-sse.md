@@ -1,5 +1,30 @@
 # Integración automática de RFID con SSE
 
+## Control manual de la puerta
+
+`POST /esp32/door` requiere `Authorization: Bearer <token>` y un body JSON:
+
+```json
+{ "state": "open" }
+```
+
+Usar `"closed"` para cerrar. Devuelve HTTP 200 con `{ "door": "open" }`
+o `{ "door": "closed" }` después del ACK del ESP32. El ACK confirma que el
+dispositivo recibió la orden; no hay sensor de posición física.
+
+Usa la conexión serial compartida con el lector y los mismos servicios de
+`esp32:console`. Si no hay conexión, detecta el único puerto USB serial
+disponible. No requiere IDs ni variables de entorno del ESP32. El control
+manual está disponible para usuarios autenticados, sin asociación del hardware
+a negocio o sucursal.
+
+Un estado inválido devuelve 400. Durante una lectura, flujo, compra pendiente
+o movimiento manual devuelve 409. Los errores de conexión (incluidos cero o
+varios puertos disponibles) o la falta de ACK devuelven 503. No reintentar
+automáticamente: la orden pudo ejecutarse aunque no se recibiera la confirmación.
+
+## Flujo automático
+
 El frontend mantiene una conexión autenticada a `GET /esp32/sensor/events`.
 Cuando recibe `sensor` con `ready: true`, llama a `POST /esp32/run-flow`, sin
 body. El POST devuelve los productos cuando termina el ciclo. No hace falta

@@ -6,9 +6,7 @@ import { MercadoPagoService } from '../../mercadopago/mercadopago.service';
   providers: [
     {
       provide: MercadoPagoService,
-      useValue: {
-
-      },
+      useValue: {},
     },
   ],
   exports: [MercadoPagoService],
@@ -16,7 +14,13 @@ import { MercadoPagoService } from '../../mercadopago/mercadopago.service';
 class TestMercadoPagoModule {}
 import { Test, TestingModule } from '@nestjs/testing';
 import { EventEmitter } from 'node:events';
-import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  ConflictException,
+  ServiceUnavailableException,
+  ValidationPipe,
+} from '@nestjs/common';
+import { User } from '../../users/entities/user.entity';
+import { SetDoorStateDto } from '../types/dto/set-door-state.dto';
 import { Esp32Module } from '../esp32.module';
 import { DatabaseModule } from '../../../database/database.module';
 import { DatabaseService } from '../../../database/database.service';
@@ -37,7 +41,10 @@ describe('ESP32 controller with the shared reader service', () => {
     listPorts: jest.fn(),
     connect: jest.fn(),
   };
-  const door = { state: 'open', open: jest.fn() };
+  const door = { state: 'open', open: jest.fn(), close: jest.fn() };
+  const user = {
+    authorization: { userId: 1, businessId: 10, branchIds: [20], roles: [] },
+  } as User;
 
   beforeEach(async () => {
     jest.resetAllMocks();
@@ -64,6 +71,107 @@ describe('ESP32 controller with the shared reader service', () => {
     await module.close();
     jest.useRealTimers();
     serial.events.removeAllListeners();
+  });
+
+  it.each(['open', 'closed'] as const)(
+    'confirms the manual %s command',
+    async (state) => {
+      await expect(controller.setDoorState({ state })).resolves.toEqual({
+        door: state,
+      });
+      expect(state === 'open' ? door.open : door.close).toHaveBeenCalledTimes(
+        1,
+      );
+    },
+  );
+
+  it('rejects invalid door states through DTO validation', async () => {
+    const pipe = new ValidationPipe({ transform: true });
+    for (const body of [{}, { state: 'invalid' }, { state: null }]) {
+      await expect(
+        pipe.transform(body, { type: 'body', metatype: SetDoorStateDto }),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+  });
+
+  it('auto-connects to the only USB device without hardware IDs', async () => {
+    serial.isConnected = false;
+    serial.listPorts.mockResolvedValue([{ path: '/dev/ttyUSB0' }]);
+    await expect(controller.setDoorState({ state: 'open' })).resolves.toEqual({
+      door: 'open',
+    });
+    expect(serial.connect).toHaveBeenCalledWith('/dev/ttyUSB0');
+    expect(door.open).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { ports: [] },
+    { ports: [{ path: '/dev/ttyUSB0' }, { path: '/dev/ttyUSB1' }] },
+  ])(
+    'does not move the door without a unique USB device: $ports',
+    async ({ ports }) => {
+      serial.isConnected = false;
+      serial.listPorts.mockResolvedValue(ports);
+      await expect(
+        controller.setDoorState({ state: 'closed' }),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(serial.connect).not.toHaveBeenCalled();
+      expect(door.close).not.toHaveBeenCalled();
+    },
+  );
+
+  it('waits for ACK and blocks other door, read and checkout operations', async () => {
+    let confirm!: () => void;
+    door.open.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          confirm = resolve;
+        }),
+    );
+    const opening = controller.setDoorState({ state: 'open' });
+    await jest.advanceTimersByTimeAsync(0);
+    await expect(controller.getSensorStatus()).resolves.toMatchObject({
+      busy: true,
+      ready: false,
+    });
+    await expect(
+      controller.setDoorState({ state: 'closed' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    await expect(controller.readTag()).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    await expect(reader.runFlow()).rejects.toBeInstanceOf(ConflictException);
+    const checkout = jest.fn();
+    await expect(
+      reader.runCheckout(user, 'key', checkout),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(checkout).not.toHaveBeenCalled();
+    confirm();
+    await expect(opening).resolves.toEqual({ door: 'open' });
+    await expect(controller.getSensorStatus()).resolves.toMatchObject({
+      busy: false,
+    });
+  });
+
+  it('blocks manual movement while a tag is being read', async () => {
+    jest.spyOn(reader, 'startInventory').mockImplementation(() => undefined);
+    const reading = controller.readTag();
+    await expect(
+      controller.setDoorState({ state: 'closed' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(door.close).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(5000);
+    await reading;
+  });
+
+  it('reports missing ACK without success and releases the manual lock', async () => {
+    door.open.mockRejectedValueOnce(new Error('Sin ACK'));
+    await expect(
+      controller.setDoorState({ state: 'open' }),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(controller.setDoorState({ state: 'closed' })).resolves.toEqual(
+      { door: 'closed' },
+    );
   });
 
   it('returns the unique tag from the module service after five seconds', async () => {

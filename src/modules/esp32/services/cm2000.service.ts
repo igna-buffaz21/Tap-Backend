@@ -59,6 +59,7 @@ export class Cm2000Service implements OnModuleDestroy {
   private temperatureGeneration = 0;
   private destroyed = false;
   private singleReadActive = false;
+  private manualDoorActive = false;
   private flowCancellation: AbortController | null = null;
   private connectionGeneration = 0;
   private checkoutKey: string | null = null;
@@ -117,6 +118,29 @@ export class Cm2000Service implements OnModuleDestroy {
     this.serial.events.off('transportError', this.onDisconnected);
   }
 
+  async setDoorState(state: 'open' | 'closed') {
+    if (this.sensorStatus.busy) {
+      throw new ConflictException(
+        'El dispositivo está ocupado o hay una compra en curso.',
+      );
+    }
+    this.manualDoorActive = true;
+    this.events.emit('availability');
+    try {
+      await this.ensureConnected();
+      if (state === 'open') await this.door.open();
+      else await this.door.close();
+      return { door: state };
+    } catch {
+      throw new ServiceUnavailableException(
+        'No se pudo confirmar la orden de la puerta.',
+      );
+    } finally {
+      this.manualDoorActive = false;
+      this.events.emit('availability');
+    }
+  }
+
   async readSingleTag(
     portPath?: string,
     signal?: AbortSignal,
@@ -126,6 +150,7 @@ export class Cm2000Service implements OnModuleDestroy {
         'Hay una compra esperando la liberación de la puerta.',
       );
     if (
+      this.manualDoorActive ||
       this.singleReadActive ||
       this.flowCancellation !== null ||
       this.isInventoryRunning ||
@@ -239,6 +264,7 @@ export class Cm2000Service implements OnModuleDestroy {
 
   private get sensorStatus(): SensorStatus {
     const busy =
+      this.manualDoorActive ||
       this.checkoutKey !== null ||
       this.checkoutStarting ||
       this.checkoutFinishing ||
@@ -322,6 +348,7 @@ export class Cm2000Service implements OnModuleDestroy {
         'Hay una compra esperando la liberación de la puerta.',
       );
     if (
+      this.manualDoorActive ||
       this.singleReadActive ||
       this.flowCancellation ||
       this.isInventoryRunning ||
@@ -453,6 +480,7 @@ export class Cm2000Service implements OnModuleDestroy {
   ) {
     const key = typeof keyValue === 'string' ? keyValue.toLowerCase() : null;
     if (
+      this.manualDoorActive ||
       this.checkoutStarting ||
       this.checkoutFinishing ||
       (this.checkoutKey && this.checkoutKey !== key)
