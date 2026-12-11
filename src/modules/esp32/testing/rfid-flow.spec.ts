@@ -1,7 +1,11 @@
 import { Subject } from 'rxjs';
 import type { MessageEvent } from '@nestjs/common';
 import { MercadoPagoService } from '../../mercadopago/mercadopago.service';
-import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Esp32Controller } from '../esp32.controller';
@@ -271,6 +275,53 @@ describe('RFID flow endpoint', () => {
       expect.objectContaining({ stage: 'error', door: 'open' }),
     );
     expect(Reflect.get(reader, 'checkoutKey')).toBeNull();
+  });
+
+  it.each([
+    {
+      error: new BadRequestException('Insufficient stock for RFID checkout'),
+      reason: 'Insufficient stock for RFID checkout',
+      statusCode: 400,
+    },
+    {
+      error: new BadRequestException({ message: ['Invalid product', 'Invalid price'] }),
+      reason: 'Invalid product; Invalid price',
+      statusCode: 400,
+    },
+    {
+      error: new Error('Internal database details must not be exposed'),
+      reason: 'No se pudo completar la compra.',
+      statusCode: 503,
+    },
+  ])('returns the safe checkout reason: $reason', async ({ error, reason, statusCode }) => {
+    const mp = { cancelRfidCheckout: jest.fn().mockResolvedValue(undefined) };
+    Reflect.set(reader, 'mercadoPago', mp);
+    const front = jest.fn();
+    reader.events.on('checkout', front);
+    const key = '22222222-2222-4222-8222-222222222222';
+    const result = reader.runCheckout(user, key, async () => {
+      await reader.runFlow(undefined, {
+        sensorTriggered: true,
+        checkoutKey: key,
+      });
+      throw error;
+    });
+    const assertion = expect(result).rejects.toMatchObject({
+      status: statusCode,
+      response: {
+        statusCode,
+        message: `${reason} La compra fue cancelada y la puerta fue abierta.`,
+        reason,
+        code: 'RFID_CHECKOUT_ERROR',
+        door: 'open',
+      },
+    });
+    await jest.advanceTimersByTimeAsync(8500);
+    await assertion;
+    expect(front).toHaveBeenLastCalledWith(
+      expect.objectContaining({ stage: 'error', message: reason, door: 'open' }),
+    );
+    expect(mp.cancelRfidCheckout).toHaveBeenCalledWith(key, user);
   });
 
   it('reports detection readiness and rejects a flow until the full stable second', async () => {

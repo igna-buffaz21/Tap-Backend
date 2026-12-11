@@ -20,6 +20,7 @@ import { SalesModule } from './modules/sales/sales.module';
 import { UsersModule } from './modules/users/users.module';
 import { Esp32Module } from './modules/esp32/esp32.module';
 import { MercadoPagoModule } from './modules/mercadopago/mercadopago.module';
+import { LuggoClubModule } from './modules/luggo-club/luggo-club.module';
 
 @Module({
   imports: [
@@ -49,6 +50,7 @@ import { MercadoPagoModule } from './modules/mercadopago/mercadopago.module';
     SalesModule,
     PaymentsModule,
     MercadoPagoModule,
+    LuggoClubModule,
     Esp32Module.forApi(),
   ],
   controllers: [AppController],

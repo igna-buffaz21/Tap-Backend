@@ -549,17 +549,38 @@ export class Cm2000Service implements OnModuleDestroy {
       return { ...result, door: this.door.state ?? 'unknown' };
     } catch (error) {
       if (key && this.checkoutKey === key) {
-        await this.finishCheckout(key, 'No se pudo completar la compra.');
+        const statusCode =
+          error instanceof HttpException ? error.getStatus() : 503;
+        const response =
+          error instanceof HttpException ? error.getResponse() : null;
+        const detail =
+          typeof response === 'string'
+            ? response
+            : (response as { message?: unknown } | null)?.message;
+        let reason = 'No se pudo completar la compra.';
+        if (typeof detail === 'string' && detail.trim()) {
+          reason = detail;
+        } else if (
+          Array.isArray(detail) &&
+          detail.length &&
+          detail.every((message) => typeof message === 'string')
+        ) {
+          reason = detail.join('; ');
+        }
+        await this.finishCheckout(key, reason);
         throw new HttpException(
           {
-            message:
+            statusCode,
+            message: `${reason} ${
               this.door.state === 'open'
                 ? 'La compra fue cancelada y la puerta fue abierta.'
-                : 'La compra falló y no se pudo confirmar la apertura de la puerta. Contactá al operador.',
+                : 'La compra falló y no se pudo confirmar la apertura de la puerta. Contactá al operador.'
+            }`,
+            reason,
             code: 'RFID_CHECKOUT_ERROR',
             door: this.door.state ?? 'unknown',
           },
-          error instanceof HttpException ? error.getStatus() : 503,
+          statusCode,
         );
       }
       throw error;

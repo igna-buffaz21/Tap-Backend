@@ -62,24 +62,23 @@ export class SalesService {
     user: User,
   ) {
     const access = this.resolveSaleAccess(user);
-    if (
-      !flow.products.length ||
-      flow.products.some(
-        ({ product }) => !product || product.status !== 'ACTIVE',
-      )
-    ) {
-      throw new BadRequestException(
-        'Every scanned RFID tag must identify an active product',
-      );
-    }
     const byProduct = new Map<number, string[]>();
     const seen = new Set<string>();
     for (const { epc, product } of flow.products) {
+      if (!product) continue;
+      if (product.status !== 'ACTIVE') {
+        throw new BadRequestException(
+          'El producto asociado a una etiqueta RFID no está activo.',
+        );
+      }
       if (!/^[a-f0-9]{24}$/i.test(epc) || seen.has(epc.toUpperCase()))
         throw new BadRequestException('Invalid or repeated RFID tag');
       seen.add(epc.toUpperCase());
-      const id = this.parsePositiveInteger(product!.id, 'product_id');
+      const id = this.parsePositiveInteger(product.id, 'product_id');
       byProduct.set(id, [...(byProduct.get(id) ?? []), epc.toUpperCase()]);
+    }
+    if (!byProduct.size) {
+      throw new BadRequestException('No hay ningún producto');
     }
     const draft = this.normalizeCreateDto({
       branch_id: branchId,

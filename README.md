@@ -101,6 +101,42 @@ no se inicia un proceso de consola por cada petición. La conexión USB permanec
 abierta para reutilizarla. Ejecutar la consola en otro proceso requiere liberar
 primero el puerto que usa el backend.
 
+## Integración con Luggo Club
+
+Configurar en el entorno privado de Luggo Box:
+
+```dotenv
+PORT=3001
+LUGGO_CLUB_API_URL=http://localhost:3000
+LUGGO_CLUB_API_KEY=<clave emitida por Luggo Club>
+```
+
+La URL debe apuntar a la base de la API (puede incluir un prefijo como `/api`).
+Usar HTTPS para la instancia de producción. La clave se configura únicamente
+en el backend; no debe enviarse al frontend ni guardarse en el repositorio.
+
+Para consumir la integración, importar `LuggoClubModule` en el módulo consumidor
+e inyectar `LuggoClubService`. `await luggoClubService.getIntegrationInfo()` consulta
+`GET /integrations/me` con `X-API-Key`. La respuesta JSON tiene tipo `unknown`
+hasta disponer del contrato de Luggo Club. La clave identifica la integración;
+este módulo no recibe IDs de negocios desde clientes.
+
+El timeout de 5 segundos incluye la lectura de la respuesta. Los errores de
+configuración generan `503`, los timeouts `504`, y los errores HTTP, de red o de
+JSON generan `502`, sin propagar cuerpos de error ni credenciales del proveedor.
+No se siguen redirecciones ni se hacen reintentos automáticos.
+
+La configuración se valida al invocar el servicio: no se consulta Luggo Club al
+arrancar la aplicación. No se agregan endpoints HTTP ni cambios al flujo de compra.
+Las pruebas aisladas de comunicación se ejecutan con:
+
+```bash
+npm test -- --runInBand --runTestsByPath src/modules/luggo-club/testing/luggo-club.service.spec.ts
+```
+
+La verificación con una instancia real requiere configurar una clave válida de
+esa instancia e invocar `getIntegrationInfo()` desde un consumidor del backend.
+
 ## Tecnologías principales
 
 - NestJS
