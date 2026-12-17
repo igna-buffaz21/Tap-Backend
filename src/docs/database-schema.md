@@ -50,6 +50,7 @@ user_branch
 customer
   id                bigint PK
   business_id       bigint FK -> business(id)
+  external_reference text NULL -- Luggo Club customer ID (migration 008)
   name              varchar(200) NULL
   phone             varchar(50) NULL
   email             varchar(255) NULL
@@ -59,6 +60,8 @@ customer
   updated_at        timestamptz DEFAULT now()
 
   UNIQUE (business_id, id)
+
+  UNIQUE (business_id, external_reference)
 
   product_category
   id                bigint PK
@@ -173,6 +176,7 @@ sale
   subtotal          numeric(14,2) DEFAULT 0 CHECK >= 0
   discount_amount   numeric(14,2) DEFAULT 0 CHECK >= 0
   total_amount      numeric(14,2) DEFAULT 0 CHECK >= 0
+  cart_detected_at  timestamptz NULL -- migration 009; first confirmed sensor signal
   notes             text NULL
   created_by        bigint NULL
   created_at        timestamptz DEFAULT now()

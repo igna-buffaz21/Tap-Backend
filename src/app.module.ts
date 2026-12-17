@@ -21,6 +21,7 @@ import { UsersModule } from './modules/users/users.module';
 import { Esp32Module } from './modules/esp32/esp32.module';
 import { MercadoPagoModule } from './modules/mercadopago/mercadopago.module';
 import { LuggoClubModule } from './modules/luggo-club/luggo-club.module';
+import { AnalyticsModule } from './modules/analytics/analytics.module';
 
 @Module({
   imports: [
@@ -51,6 +52,7 @@ import { LuggoClubModule } from './modules/luggo-club/luggo-club.module';
     PaymentsModule,
     MercadoPagoModule,
     LuggoClubModule,
+    AnalyticsModule,
     Esp32Module.forApi(),
   ],
   controllers: [AppController],

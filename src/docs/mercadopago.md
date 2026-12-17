@@ -150,8 +150,12 @@ La acreditación exige estado de orden `processed/accredited`, estado de transac
 externa, caja y tipo QR dinámico coincidentes. Solo hay una transacción por orden.
 También verifica `total_paid_amount` si la API lo incluye.
 El nombre del medio se obtiene de `payment_method.id` o `type`.
-`accredited_at` conserva `date_approved` cuando el proveedor lo entrega; queda
-`null` si no hay una fecha de acreditación explícita. El vencimiento se calcula
+`accredited_at` conserva la primera fecha guardada. Para una orden acreditada usa
+`date_approved` cuando el proveedor lo entrega; si falta, usa `last_updated_date`
+de la orden validada. Este fallback es la última actualización de la orden y puede
+diferir de la hora exacta de aprobación. No usa la hora de recepción del webhook.
+Una orden ya acreditada con fecha nula se completa al volver a sincronizarla si el
+proveedor sigue informando su estado acreditado. El vencimiento se calcula
 desde `created_date` y `expiration_time` del proveedor al sincronizar por primera vez;
 luego conserva `expires_at`. No usa la duración actual del entorno para recalcular
 el vencimiento de una orden existente.
@@ -371,7 +375,7 @@ Ejemplo de evento luego de completar la compra:
 
 ```text
 event: payment
-data: {"id":"171f2ac2-5c0a-497a-b6db-1964798d163e","order_id":"ORD...","amount":"1000.00","accredited_amount":"1000.00","currency":"ARS","status":"processed","status_detail":"accredited","expires_at":"2026-11-26T15:05:00.000Z","accredited_at":null,"checkout":{"payment_id":11,"sale_id":10,"sale_status":"COMPLETED","payment_status":"COMPLETED","status":"completed","success":true}}
+data: {"id":"171f2ac2-5c0a-497a-b6db-1964798d163e","order_id":"ORD...","amount":"1000.00","accredited_amount":"1000.00","currency":"ARS","status":"processed","status_detail":"accredited","expires_at":"2026-11-26T15:05:00.000Z","accredited_at":"2026-11-26T15:01:00.000Z","checkout":{"payment_id":11,"sale_id":10,"sale_status":"COMPLETED","payment_status":"COMPLETED","status":"completed","success":true}}
 ```
 
 El stream no repite estados idénticos ni incluye el carrito, QR o imagen: mantener

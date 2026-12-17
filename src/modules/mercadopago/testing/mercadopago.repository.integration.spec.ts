@@ -8,6 +8,7 @@ import { MercadoPagoRepository } from '../mercadopago.repository';
 import { MercadoPagoService } from '../mercadopago.service';
 import { SalesRepository } from '../../sales/sales.repository';
 import { SalesService } from '../../sales/sales.service';
+import { LuggoClubService } from '../../luggo-club/luggo-club.service';
 import { SaleItemsRepository } from '../../sale-items/sale-items.repository';
 import { StockMovementsRepository } from '../../stock-movements/stock-movements.repository';
 import { PaymentsRepository } from '../../payments/payments.repository';
@@ -91,6 +92,12 @@ integration('MercadoPagoRepository PostgreSQL integration', () => {
     await database.query(
       readFileSync(
         join(process.cwd(), 'migrations/007_link_rfid_checkout_payments.sql'),
+        'utf8',
+      ),
+    );
+    await database.query(
+      readFileSync(
+        join(process.cwd(), 'migrations/009_add_sale_cart_detected_at.sql'),
         'utf8',
       ),
     );
@@ -262,6 +269,7 @@ integration('MercadoPagoRepository PostgreSQL integration', () => {
           (epc) => ({ epc, product: { id: 9, status: 'ACTIVE' } as Product }),
         ),
         total: 2,
+        cart_detected_at: new Date('2026-12-16T15:30:00.000Z'),
         door: 'open' as const,
       });
 
@@ -298,6 +306,7 @@ integration('MercadoPagoRepository PostgreSQL integration', () => {
           new StockMovementsRepository(database),
         ),
         authorization,
+        {} as LuggoClubService,
       );
       const payments = new PaymentsService(
         new PaymentsRepository(database),
@@ -385,6 +394,117 @@ integration('MercadoPagoRepository PostgreSQL integration', () => {
         requestId,
       );
     }
+
+    it('persists detection, derives duration from provider accreditation and preserves both on retries', async () => {
+      const key = randomUUID();
+      const scanner = jest.fn().mockImplementation(scan);
+      const started = await service.createRfidCheckout(user, 2, key, scanner);
+      expect(started.payment_order.cart_detected_at?.toISOString()).toBe(
+        '2026-12-16T15:30:00.000Z',
+      );
+      expect(started.payment_order.duration_seconds).toBeNull();
+      credit();
+      provider.transactions.payments[0].date_approved =
+        '2026-12-16T15:30:42.500Z';
+      await Promise.all([notify(), notify()]);
+      const result = await service.getOrder(started.payment_order.id, user);
+      expect(result.duration_seconds).toBe(42.5);
+      expect(result.accredited_at?.toISOString()).toBe(
+        '2026-12-16T15:30:42.500Z',
+      );
+      expect(result.checkout).toMatchObject({
+        duration_seconds: 42.5,
+        success: true,
+      });
+      const saleId = result.checkout!.sale_id;
+      const sales = new SalesRepository(
+        database,
+        new SaleItemsRepository(),
+        new StockMovementsRepository(database),
+      );
+      await expect(sales.findByIdForBusiness(saleId, 1)).resolves.toMatchObject(
+        {
+          duration_seconds: 42.5,
+          cart_detected_at: new Date('2026-12-16T15:30:00.000Z'),
+          accredited_at: new Date('2026-12-16T15:30:42.500Z'),
+        },
+      );
+      const page = await sales.findAllForBusiness(1);
+      expect(
+        page.sales.find((sale) => Number(sale.id) === Number(saleId))
+          ?.duration_seconds,
+      ).toBe(42.5);
+      await expect(sales.findByIdForBusiness(saleId, 2)).resolves.toBeNull();
+      await expect(
+        repository.findPaymentStatus(1, started.payment_order.id),
+      ).resolves.toMatchObject({ duration_seconds: 42.5 });
+      provider.transactions.payments[0].date_approved =
+        '2026-12-16T15:31:00.000Z';
+      provider.last_updated_date = new Date(Date.now() + 2000).toISOString();
+      await notify();
+      const retried = await service.createRfidCheckout(user, 2, key, scanner);
+      expect(retried.payment_order.duration_seconds).toBe(42.5);
+      expect(retried.payment_order.cart_detected_at?.toISOString()).toBe(
+        '2026-12-16T15:30:00.000Z',
+      );
+      expect(scanner).toHaveBeenCalledTimes(1);
+    });
+
+    it('persists the provider update time when an accredited payment omits date_approved', async () => {
+      const started = await service.createRfidCheckout(
+        user,
+        2,
+        randomUUID(),
+        scan,
+      );
+      credit();
+      provider.last_updated_date = '2026-12-16T15:30:42.500Z';
+      await notify();
+      const result = await service.getOrder(started.payment_order.id, user);
+      expect(result.checkout?.success).toBe(true);
+      expect(result.accredited_at?.toISOString()).toBe(
+        '2026-12-16T15:30:42.500Z',
+      );
+      expect(result.duration_seconds).toBe(42.5);
+      const persisted = await database.query(
+        'SELECT accredited_at FROM mercadopago_orders WHERE id = $1',
+        [result.id],
+      );
+      expect(persisted.rows[0].accredited_at.toISOString()).toBe(
+        '2026-12-16T15:30:42.500Z',
+      );
+      provider.last_updated_date = '2026-12-16T15:31:00.000Z';
+      await notify();
+      const retried = await service.getOrder(started.payment_order.id, user);
+      expect(retried.duration_seconds).toBe(42.5);
+    });
+
+    it.each([undefined, new Date('2026-12-16T15:31:00.000Z')])(
+      'returns null duration for absent detection or an accreditation earlier than detection (%s)',
+      async (cartDetectedAt) => {
+        const started = await service.createRfidCheckout(
+          user,
+          2,
+          randomUUID(),
+          async () => ({ ...(await scan()), cart_detected_at: cartDetectedAt }),
+        );
+        credit();
+        provider.transactions.payments[0].date_approved =
+          '2026-12-16T15:30:42.500Z';
+        await notify();
+        const result = await service.getOrder(started.payment_order.id, user);
+        expect(result.duration_seconds).toBeNull();
+        expect(result.checkout?.duration_seconds).toBeNull();
+        const sales = new SalesRepository(
+          database,
+          new SaleItemsRepository(),
+          new StockMovementsRepository(database),
+        );
+        await expect(
+          sales.findByIdForBusiness(result.checkout!.sale_id, 1),
+        ).resolves.toMatchObject({ duration_seconds: null });
+      },
+    );
 
     it('creates the quoted cart, completes once on concurrent webhooks and preserves its prices on retries', async () => {
       const key = randomUUID();
@@ -505,7 +625,7 @@ integration('MercadoPagoRepository PostgreSQL integration', () => {
           total: 1,
           door: 'open',
         })),
-      ).rejects.toThrow('active product');
+      ).rejects.toThrow('No hay ningún producto');
       expect(fetchMock).not.toHaveBeenCalled();
     });
 

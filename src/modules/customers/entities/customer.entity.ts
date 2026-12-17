@@ -4,6 +4,7 @@ export type CustomerStatus = (typeof CUSTOMER_STATUSES)[number];
 export class Customer {
   id!: number;
   business_id!: number;
+  external_reference!: string | null;
   status!: CustomerStatus;
   name!: string;
   phone!: string;

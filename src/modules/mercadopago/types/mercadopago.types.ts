@@ -83,6 +83,8 @@ export interface OrderPaymentStatus extends Pick<
   | 'accredited_at'
 > {
   sale_id: string | null;
+  cart_detected_at: Date | null;
+  duration_seconds: number | null;
   internal_payment_id: string | null;
   sale_status: string | null;
   payment_status: string | null;

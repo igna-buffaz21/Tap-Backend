@@ -1,6 +1,9 @@
 import type { Product } from '../../products/entities/product.entity';
 
 export interface RfidCheckout {
+  cart_detected_at: Date | null;
+  accredited_at: Date | null;
+  duration_seconds: number | null;
   payment_id: number;
   sale_id: number;
   branch_id: number;

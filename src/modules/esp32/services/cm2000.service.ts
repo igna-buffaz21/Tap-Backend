@@ -357,7 +357,9 @@ export class Cm2000Service implements OnModuleDestroy {
       throw new ConflictException('El lector RFID está ocupado.');
     }
     signal?.throwIfAborted();
-    if (options.sensorTriggered) this.sensor.consumeDetection();
+    const cartDetectedAt = options.sensorTriggered
+      ? this.sensor.consumeDetection()
+      : undefined;
     const flow = new AbortController();
     this.flowCancellation = flow;
     if (options.checkoutKey) this.checkoutKey = options.checkoutKey;
@@ -419,7 +421,12 @@ export class Cm2000Service implements OnModuleDestroy {
       flow.signal.throwIfAborted();
       if (options.checkoutKey) {
         progress({ stage: 'awaitingPayment' });
-        return { epcs: [...epcs], total: epcs.size, door: 'closed' };
+        return {
+          epcs: [...epcs],
+          total: epcs.size,
+          door: 'closed',
+          cart_detected_at: cartDetectedAt,
+        };
       }
       progress({ stage: 'reopening', epcs: [...epcs] });
       await this.door.open();

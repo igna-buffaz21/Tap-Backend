@@ -3,6 +3,7 @@ import { SaleItemsRepository } from '../../sale-items/sale-items.repository';
 import { StockMovementsRepository } from '../../stock-movements/stock-movements.repository';
 import { SalesRepository } from '../sales.repository';
 import { SalesService } from '../sales.service';
+import { LuggoClubService } from '../../luggo-club/luggo-club.service';
 import { AuthorizationScopeService } from '../../auth/authorization-scope.service';
 import { User } from '../../users/entities/user.entity';
 import { BadRequestException } from '@nestjs/common';
@@ -21,7 +22,11 @@ describe('SalesRepository stock transaction', () => {
     stockMovementsRepository as unknown as StockMovementsRepository,
   );
 
-  const service = new SalesService(repository, new AuthorizationScopeService());
+  const service = new SalesService(
+    repository,
+    new AuthorizationScopeService(),
+    {} as LuggoClubService,
+  );
   const user = (userId = 7) =>
     ({
       authorization: {
@@ -218,6 +223,9 @@ describe('SalesRepository stock transaction', () => {
           status: 'CANCELLED',
           created_by: 7,
           created_by_user_name: 'Juan Pérez',
+          cart_detected_at: null,
+          accredited_at: null,
+          duration_seconds: null,
           subtotal: 3000,
           discount_amount: 100,
           total_amount: 2900,

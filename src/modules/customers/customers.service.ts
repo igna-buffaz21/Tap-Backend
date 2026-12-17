@@ -10,6 +10,7 @@ import {
 } from '../../common/utils/phone';
 import { AuthorizationScopeService } from '../auth/authorization-scope.service';
 import { User } from '../users/entities/user.entity';
+import { LuggoClubService } from '../luggo-club/luggo-club.service';
 import { CreateCustomerDto } from './dto/create-customer.dto';
 import { UpdateCustomerDto } from './dto/update-customer.dto';
 import { UpdateCustomerStatusDto } from './dto/update-customer-status.dto';
@@ -21,6 +22,7 @@ export class CustomersService {
   constructor(
     private readonly customersRepository: CustomersRepository,
     private readonly authorizationScope: AuthorizationScopeService,
+    private readonly luggoClub: LuggoClubService,
   ) {}
 
   async createForBusiness(
@@ -112,7 +114,10 @@ export class CustomersService {
     );
     if (!customer)
       throw new NotFoundException('Customer not found for business');
-    return customer;
+    const points = customer.external_reference
+      ? await this.luggoClub.getCustomerPoints(customer.external_reference)
+      : null;
+    return { ...customer, balance: points?.balance ?? null };
   }
 
   findByPhoneForBusiness(

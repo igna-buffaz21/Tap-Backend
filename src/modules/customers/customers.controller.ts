@@ -114,7 +114,11 @@ export class CustomersController {
   }
 
   @Get(':id')
-  @ApiOperation({ summary: 'Obtener cliente por id' })
+  @ApiOperation({
+    summary: 'Obtener cliente por id con su saldo de puntos de Luggo Club',
+    description:
+      'Devuelve los datos locales y balance consultado en Luggo Club usando external_reference. Si no tiene referencia externa, balance es null. Propaga los errores de la integración.',
+  })
   findOne(
     @Param('id') id: string,
     @CurrentUser() currentUser: User,

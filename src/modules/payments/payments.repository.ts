@@ -49,8 +49,13 @@ export class PaymentsRepository {
       client ?? this.databaseService;
     const result = await executor.query<RfidCheckout>(
       `SELECT p.id AS payment_id, s.id AS sale_id, s.branch_id, s.created_by,
-         s.status AS sale_status, p.status AS payment_status, p.amount::text AS amount
+         s.status AS sale_status, p.status AS payment_status, p.amount::text AS amount,
+         s.cart_detected_at, o.accredited_at,
+         CASE WHEN o.accredited_at >= s.cart_detected_at THEN
+           EXTRACT(EPOCH FROM (o.accredited_at - s.cart_detected_at))::float8
+         END AS duration_seconds
        FROM payment p JOIN sale s ON s.id=p.sale_id
+       LEFT JOIN mercadopago_orders o ON o.id=p.mercadopago_order_id AND o.business_id=s.business_id
        WHERE s.business_id=$1 AND p.mercadopago_order_id=$2
        ${client ? 'FOR UPDATE OF p, s' : ''}`,
       [businessId, orderId],

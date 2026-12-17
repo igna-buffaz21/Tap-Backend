@@ -8,6 +8,7 @@ export class SensorService implements OnModuleDestroy {
   readonly events = new EventEmitter();
   private detected: boolean | null = null;
   private detectedSince: number | null = null;
+  private detectedAt: Date | null = null;
   private consumed = false;
   private confirmationTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly onFrame = (type: number, data: Buffer) => {
@@ -21,6 +22,7 @@ export class SensorService implements OnModuleDestroy {
     if (this.detected !== detected) {
       this.detected = detected;
       this.detectedSince = detected ? performance.now() : null;
+      this.detectedAt = detected ? new Date() : null;
       this.consumed = false;
       clearTimeout(this.confirmationTimer);
       if (detected) {
@@ -36,6 +38,7 @@ export class SensorService implements OnModuleDestroy {
   private readonly resetState = () => {
     clearTimeout(this.confirmationTimer);
     this.detectedSince = null;
+    this.detectedAt = null;
     this.consumed = false;
     if (this.detected !== null) {
       this.detected = null;
@@ -67,13 +70,15 @@ export class SensorService implements OnModuleDestroy {
     return this.confirmed && !this.consumed;
   }
 
-  consumeDetection(): void {
+  consumeDetection(): Date {
     if (!this.ready)
       throw new ConflictException(
         'No hay una nueva detección estable del sensor.',
       );
+    const detectedAt = new Date(this.detectedAt!);
     this.consumed = true;
     this.events.emit('status');
+    return detectedAt;
   }
 
   waitForObject(signal: AbortSignal, requireClear = false): Promise<void> {

@@ -3,12 +3,14 @@ import { AuthorizationScopeService } from '../../auth/authorization-scope.servic
 import { User } from '../../users/entities/user.entity';
 import { SalesRepository } from '../sales.repository';
 import { SalesService } from '../sales.service';
+import { LuggoClubService } from '../../luggo-club/luggo-club.service';
 
 describe('SalesService pagination', () => {
   const repository = { findAllForBusiness: jest.fn() };
   const service = new SalesService(
     repository as unknown as SalesRepository,
     new AuthorizationScopeService(),
+    {} as LuggoClubService,
   );
   const user = (): User =>
     ({

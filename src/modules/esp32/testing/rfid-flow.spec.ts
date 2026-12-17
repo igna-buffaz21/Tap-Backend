@@ -153,12 +153,16 @@ describe('RFID flow endpoint', () => {
   });
 
   it('keeps the checkout door closed after reading and blocks another flow or tag registration', async () => {
+    const detectedAt = new Date(Date.now() - 1000);
     const finished = reader.runFlow(undefined, {
       sensorTriggered: true,
       checkoutKey: '22222222-2222-4222-8222-222222222222',
     });
     await jest.advanceTimersByTimeAsync(8500);
-    await expect(finished).resolves.toMatchObject({ door: 'closed' });
+    await expect(finished).resolves.toMatchObject({
+      door: 'closed',
+      cart_detected_at: detectedAt,
+    });
     expect(door.open).toHaveBeenCalledTimes(1);
     expect(door.close).toHaveBeenCalledTimes(1);
     await expect(reader.readSingleTag()).rejects.toBeInstanceOf(

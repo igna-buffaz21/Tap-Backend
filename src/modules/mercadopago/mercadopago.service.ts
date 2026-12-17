@@ -31,6 +31,8 @@ import type {
   OrderPaymentStatus,
 } from './types/mercadopago.types';
 import type { RfidCheckout } from '../payments/types/rfid-checkout.types';
+import type { TestCheckoutDto } from '../sales/types/dto/test-checkout.dto';
+import type { CheckoutQuote } from '../sales/types/sales.types';
 
 @Injectable()
 export class MercadoPagoService {
@@ -64,7 +66,8 @@ export class MercadoPagoService {
     if (previous && previousCheckout) {
       if (
         previousCheckout.branch_id !== branchId ||
-        previousCheckout.created_by !== user.authorization!.userId
+        previousCheckout.created_by !== user.authorization!.userId ||
+        previousCheckout.items.some((item) => item.rfid_epcs.length === 0)
       )
         throw new ConflictException('Key is already used by another operation');
       orderId = previous.id;
@@ -75,21 +78,7 @@ export class MercadoPagoService {
         );
       const flow = await scan();
       const quote = await this.sales.quoteRfidCheckout(branchId, flow, user);
-      orderId = await this.repository.withCheckoutReservation(
-        { businessId, idempotencyKey: key, amount: quote.amount },
-        async (local, created, client) => {
-          if (!local || local.requested_amount !== quote.amount)
-            throw new ConflictException('Idempotency key is already used');
-          await this.payments.prepareRfidCheckout(
-            client,
-            local,
-            quote.sale,
-            quote.userId,
-            created,
-          );
-          return local.id;
-        },
-      );
+      orderId = await this.reserveCheckout(businessId, key, quote);
     }
     const checkout = await this.payments.getRfidCheckout(businessId, orderId);
     if (!checkout) throw new ConflictException('Checkout preparation failed');
@@ -108,6 +97,94 @@ export class MercadoPagoService {
       total: checkout.items.reduce((sum, item) => sum + item.quantity, 0),
       payment_order: paymentOrder,
     };
+  }
+
+  async createTestCheckout(
+    user: User,
+    dto: TestCheckoutDto,
+    keyValue: unknown,
+  ) {
+    const businessId = this.businessForUser(user);
+    const key = this.uuid(keyValue, 'X-Idempotency-Key');
+    const sale = await this.sales.validateTestCheckout(dto, user);
+    const previous = await this.repository.findByKey(businessId, key);
+    let checkout = previous
+      ? await this.payments.getRfidCheckout(businessId, previous.id)
+      : null;
+    let orderId: string;
+    if (previous) {
+      if (!checkout) {
+        throw new ConflictException(
+          'Key is already used by a standalone order',
+        );
+      }
+      // Compare the original cart without recalculating its saved prices.
+      const originalItems = checkout.items
+        .map((item) => [item.product_id, item.quantity])
+        .sort((a, b) => a[0] - b[0]);
+      const requestedItems = sale.items
+        .map((item) => [item.product_id, item.quantity])
+        .sort((a, b) => a[0] - b[0]);
+      if (
+        checkout.branch_id !== sale.branch_id ||
+        checkout.created_by !== user.authorization!.userId ||
+        checkout.items.some((item) => item.rfid_epcs.length > 0) ||
+        JSON.stringify(originalItems) !== JSON.stringify(requestedItems)
+      ) {
+        throw new ConflictException('Key is already used by another checkout');
+      }
+      orderId = previous.id;
+    } else {
+      const quote = await this.sales.quoteTestCheckout(sale, user);
+      orderId = await this.reserveCheckout(businessId, key, quote);
+      checkout = await this.payments.getRfidCheckout(businessId, orderId);
+    }
+    if (!checkout) throw new ConflictException('Checkout preparation failed');
+    const paymentOrder =
+      checkout.payment_status === 'PENDING'
+        ? await this.createOrder(
+            {
+              amount: checkout.amount,
+              description: 'Compra de prueba sin RFID',
+            },
+            user,
+            key,
+          )
+        : await this.getOrder(orderId, user);
+    return {
+      sale_id: checkout.sale_id,
+      items: checkout.items.map((item) => ({
+        product_id: item.product_id,
+        quantity: item.quantity,
+        unit_price: item.unit_price,
+        subtotal: item.subtotal,
+      })),
+      total_amount: checkout.amount,
+      payment_order: paymentOrder,
+    };
+  }
+
+  private reserveCheckout(
+    businessId: number,
+    key: string,
+    quote: CheckoutQuote,
+  ): Promise<string> {
+    return this.repository.withCheckoutReservation(
+      { businessId, idempotencyKey: key, amount: quote.amount },
+      async (local, created, client) => {
+        if (!local || local.requested_amount !== quote.amount) {
+          throw new ConflictException('Idempotency key is already used');
+        }
+        await this.payments.prepareRfidCheckout(
+          client,
+          local,
+          quote.sale,
+          quote.userId,
+          created,
+        );
+        return local.id;
+      },
+    );
   }
 
   async cancelRfidCheckout(keyValue: unknown, user: User) {
@@ -287,6 +364,8 @@ export class MercadoPagoService {
           status_detail: row.status_detail,
           expires_at: row.expires_at,
           accredited_at: row.accredited_at,
+          cart_detected_at: row.cart_detected_at,
+          duration_seconds: row.duration_seconds,
           checkout: checkout
             ? {
                 ...checkout,
@@ -657,11 +736,14 @@ export class MercadoPagoService {
         payment.payment_method?.id ?? payment.payment_method?.type ?? null,
       qr_data: remote.type_response?.qr_data ?? null,
       expires_at: expires,
-      // Do not invent an accreditation timestamp from notification receipt time.
-      accredited_at:
-        credited && payment.date_approved
-          ? this.providerDate(payment.date_approved)
-          : null,
+      // Orders may omit date_approved. For a validated accredited order, use
+      // its provider update time as a fallback, preserving the first saved date.
+      accredited_at: credited
+        ? row.accredited_at ??
+          (payment.date_approved
+            ? this.providerDate(payment.date_approved)
+            : updated)
+        : null,
       provider_updated_at: updated,
     };
   }
@@ -711,6 +793,8 @@ export class MercadoPagoService {
       payment_method: order.payment_method,
       expires_at: order.expires_at,
       accredited_at: order.accredited_at,
+      cart_detected_at: checkout?.cart_detected_at ?? null,
+      duration_seconds: checkout?.duration_seconds ?? null,
       qr_data: order.qr_data,
       qr_image:
         order.qr_data && !checkout

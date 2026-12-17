@@ -11,6 +11,13 @@ import {
   StockMovementsRepository,
 } from '../stock-movements/stock-movements.repository';
 import { Sale } from './entities/sale.entity';
+import type {
+  LoyaltyCustomerSyncInput,
+  SaleDetail,
+  SalesListFilter,
+  SalesAnalyticsFilter,
+  SalesAnalyticsMetric,
+} from './types/sales.types';
 
 interface QueryExecutor {
   query<T extends QueryResultRow = QueryResultRow>(
@@ -35,6 +42,7 @@ export interface SalePage {
 }
 
 export interface CreateSaleRecord {
+  cart_detected_at?: Date;
   branch_id: number;
   customer_id: number | null;
   discount_amount: number;
@@ -78,6 +86,157 @@ export class SalesRepository {
     private readonly saleItemsRepository: SaleItemsRepository,
     private readonly stockMovementsRepository: StockMovementsRepository,
   ) {}
+
+  async getAnalytics(
+    metric: SalesAnalyticsMetric,
+    filter: SalesAnalyticsFilter,
+    limit = 10,
+  ) {
+    let sql: string;
+    switch (metric) {
+      case 'overview':
+        sql = `${this.analyticsSalesCte()}
+          SELECT jsonb_build_object(
+            'total_revenue', ROUND(COALESCE(SUM(total_amount), 0), 2)::text,
+            'total_sales', COUNT(*),
+            'average_ticket', ROUND(AVG(total_amount), 2)::text,
+            'total_products_sold', (SELECT COALESCE(SUM(si.quantity), 0)::float8
+              FROM sale_item si JOIN analytics_sales s ON s.id = si.sale_id),
+            'average_checkout_seconds', ROUND(AVG(checkout_seconds), 3)::float8,
+            'gross_profit', CASE WHEN COUNT(*) = 0 THEN '0.00' ELSE NULL END
+          ) AS result FROM analytics_sales`;
+        break;
+      case 'revenue':
+        sql = `${this.analyticsSalesCte()}, ${this.analyticsBucketsCte(filter)}
+          SELECT jsonb_build_object('granularity', $6::text,
+            'data', COALESCE(jsonb_agg(jsonb_build_object(
+              'date', label, 'revenue', revenue) ORDER BY bucket), '[]'::jsonb)) AS result
+          FROM (SELECT b.bucket, b.label,
+              ROUND(COALESCE(SUM(s.total_amount), 0), 2)::text AS revenue
+            FROM buckets b LEFT JOIN bucketed_sales s ON s.bucket = b.bucket
+            GROUP BY b.bucket, b.label) evolution`;
+        break;
+      case 'top-products':
+        // Allocate header discounts using historical line subtotals. Largest
+        // remainder allocation preserves the exact sale total down to the cent.
+        sql = `${this.analyticsSalesCte()}, line_totals AS (
+            SELECT si.id, si.sale_id, si.product_id, si.quantity, si.subtotal,
+              s.total_amount, SUM(si.subtotal) OVER (PARTITION BY si.sale_id) AS line_total
+            FROM sale_item si JOIN analytics_sales s ON s.id = si.sale_id
+          ), raw_items AS (
+            SELECT *, COALESCE(subtotal * total_amount * 100 / NULLIF(line_total, 0), 0) AS cents
+            FROM line_totals
+          ), ranked_items AS (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY sale_id ORDER BY cents - FLOOR(cents) DESC, id) AS rank,
+              SUM(FLOOR(cents)) OVER (PARTITION BY sale_id) AS allocated_cents
+            FROM raw_items
+          ), product_totals AS (
+            SELECT product_id, SUM(quantity)::float8 AS quantity_sold,
+              ROUND(SUM((FLOOR(cents) + CASE WHEN rank <= total_amount * 100 - allocated_cents
+                THEN 1 ELSE 0 END) / 100), 2)::text AS total_revenue
+            FROM ranked_items GROUP BY product_id
+          ), top_products AS (
+            SELECT t.product_id::text AS product_id, p.name AS product_name,
+              t.quantity_sold, t.total_revenue
+            FROM product_totals t LEFT JOIN product p ON p.id = t.product_id AND p.business_id = $1
+            ORDER BY t.quantity_sold DESC, t.product_id ASC LIMIT $7
+          ) SELECT jsonb_build_object('data', COALESCE(jsonb_agg(to_jsonb(t)
+              ORDER BY t.quantity_sold DESC, t.product_id::bigint ASC), '[]'::jsonb)) AS result
+            FROM top_products t`;
+        break;
+      case 'sales-by-hour':
+        sql = `${this.analyticsSalesCte()}, hours AS (SELECT generate_series(0, 23) AS hour),
+          counts AS (SELECT EXTRACT(HOUR FROM accredited_at AT TIME ZONE $5)::int AS hour,
+            COUNT(*) AS total_sales FROM analytics_sales GROUP BY 1)
+          SELECT jsonb_build_object('data', jsonb_agg(jsonb_build_object(
+            'hour', h.hour, 'total_sales', COALESCE(c.total_sales, 0)) ORDER BY h.hour)) AS result
+          FROM hours h LEFT JOIN counts c ON c.hour = h.hour`;
+        break;
+      case 'checkout-time':
+        sql = `${this.analyticsSalesCte()}, ${this.analyticsBucketsCte(filter)}, evolution AS (
+            SELECT b.bucket, b.label, ROUND(AVG(s.checkout_seconds), 3)::float8 AS average_seconds,
+              COUNT(s.checkout_seconds) AS sample_size
+            FROM buckets b LEFT JOIN bucketed_sales s ON s.bucket = b.bucket
+            GROUP BY b.bucket, b.label
+          ) SELECT jsonb_build_object(
+            'average_seconds', ROUND(AVG(checkout_seconds), 3)::float8,
+            'median_seconds', percentile_cont(0.5) WITHIN GROUP (ORDER BY checkout_seconds::float8),
+            'min_seconds', MIN(checkout_seconds)::float8,
+            'max_seconds', MAX(checkout_seconds)::float8,
+            'p90_seconds', percentile_cont(0.9) WITHIN GROUP (ORDER BY checkout_seconds::float8),
+            'sample_size', COUNT(checkout_seconds), 'granularity', $6::text,
+            'evolution', (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+              'date', label, 'average_seconds', average_seconds, 'sample_size', sample_size)
+              ORDER BY bucket), '[]'::jsonb) FROM evolution)
+          ) AS result FROM analytics_sales`;
+        break;
+    }
+    const result = await this.databaseService.query<{
+      result: Record<string, unknown>;
+    }>(sql, [
+      filter.businessId,
+      filter.allowedBranchIds,
+      filter.from,
+      filter.to,
+      filter.timeZone,
+      filter.granularity,
+      limit,
+    ]);
+    return result.rows[0].result;
+  }
+
+  // One eligibility rule shared by every metric; payments are reduced to one
+  // row per sale before joining items, preventing duplicated money and counts.
+  private analyticsSalesCte(): string {
+    return `WITH parameters AS (
+      SELECT $1::bigint AS business_id, $2::bigint[] AS branch_ids,
+        $3::timestamptz AS from_at, $4::timestamptz AS to_at,
+        $5::text AS time_zone, $6::text AS granularity, $7::int AS product_limit
+    ), paid_sales AS (
+      SELECT s.id, s.total_amount, s.cart_detected_at, payments.accredited_at
+      FROM parameters args JOIN sale s
+        ON s.business_id = args.business_id AND s.branch_id = ANY(args.branch_ids)
+      JOIN LATERAL (
+        SELECT SUM(p.amount) FILTER (WHERE p.status = 'COMPLETED'
+            AND o.status = 'processed' AND o.status_detail = 'accredited'
+            AND o.accredited_amount = o.requested_amount AND p.amount = o.requested_amount
+            AND o.accredited_at IS NOT NULL) AS paid,
+          MAX(o.accredited_at) FILTER (WHERE p.status = 'COMPLETED'
+            AND o.status = 'processed' AND o.status_detail = 'accredited'
+            AND o.accredited_amount = o.requested_amount AND p.amount = o.requested_amount) AS accredited_at,
+          BOOL_OR(p.status = 'REFUNDED' OR o.status = 'refunded') AS refunded
+        FROM payment p LEFT JOIN mercadopago_orders o
+          ON o.id = p.mercadopago_order_id AND o.business_id = s.business_id
+        WHERE p.sale_id = s.id
+      ) payments ON true
+      WHERE s.status = 'COMPLETED' AND s.total_amount > 0
+        AND payments.paid >= s.total_amount AND NOT COALESCE(payments.refunded, false)
+        AND payments.accredited_at >= args.from_at AND payments.accredited_at < args.to_at
+    ), analytics_sales AS (
+      SELECT *, CASE WHEN isfinite(cart_detected_at) AND isfinite(accredited_at)
+        AND accredited_at >= cart_detected_at
+        THEN EXTRACT(EPOCH FROM accredited_at - cart_detected_at) END AS checkout_seconds
+      FROM paid_sales
+    )`;
+  }
+
+  private analyticsBucketsCte(filter: SalesAnalyticsFilter): string {
+    const hourly = filter.granularity === 'hour';
+    const bucket = hourly
+      ? "date_bin('1 hour', accredited_at, $3::timestamptz)"
+      : 'date_trunc($6, accredited_at AT TIME ZONE $5) AT TIME ZONE $5';
+    const series = hourly
+      ? "SELECT step AS bucket FROM generate_series($3::timestamptz, $4::timestamptz - interval '1 microsecond', interval '1 hour') step"
+      : `SELECT step AT TIME ZONE $5 AS bucket FROM generate_series(
+          date_trunc($6, $3::timestamptz AT TIME ZONE $5),
+          date_trunc($6, ($4::timestamptz - interval '1 microsecond') AT TIME ZONE $5),
+          CASE WHEN $6 = 'month' THEN interval '1 month' ELSE interval '1 day' END) step`;
+    const label = hourly
+      ? `to_char(bucket AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`
+      : `to_char(bucket AT TIME ZONE $5, '${filter.granularity === 'month' ? 'YYYY-MM' : 'YYYY-MM-DD'}')`;
+    return `bucketed_sales AS (SELECT *, ${bucket} AS bucket FROM analytics_sales),
+      bucket_series AS (${series}), buckets AS (SELECT bucket, ${label} AS label FROM bucket_series)`;
+  }
 
   withTransaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
     return this.databaseService.withTransaction(work);
@@ -162,9 +321,10 @@ export class SalesRepository {
             discount_amount,
             total_amount,
             notes,
-            created_by
+            created_by,
+            cart_detected_at
           )
-          VALUES ($1, $2, $3, $9, $4, $5, $6, $7, $8)
+          VALUES ($1, $2, $3, $9, $4, $5, $6, $7, $8, $10)
           RETURNING *
         `,
       [
@@ -177,6 +337,7 @@ export class SalesRepository {
         sale.notes,
         createdByUserId,
         status,
+        sale.cart_detected_at ?? null,
       ],
     );
     // Convertimos la fila recién creada al formato que devuelve la API.
@@ -235,15 +396,23 @@ export class SalesRepository {
     id: number,
     businessId: number,
     accessFilter?: SaleAccessFilter,
-  ): Promise<Sale | null> {
+  ): Promise<SaleDetail | null> {
     const values: unknown[] = [id, businessId];
     const conditions = ['s.id = $1', 's.business_id = $2'];
     this.applyAccessFilter(conditions, values, accessFilter);
 
-    const result = await this.databaseService.query<SaleRow>(
+    const result = await this.databaseService.query<
+      SaleRow & { customer_name: string | null }
+    >(
       `
-        SELECT s.*
+        SELECT s.*, c.name AS customer_name, (
+          SELECT MIN(o.accredited_at)
+          FROM payment p JOIN mercadopago_orders o ON o.id = p.mercadopago_order_id
+          WHERE p.sale_id = s.id AND o.business_id = s.business_id
+        ) AS accredited_at
         FROM sale s
+        LEFT JOIN customer c
+          ON c.id = s.customer_id AND c.business_id = s.business_id
         WHERE ${conditions.join('\n          AND ')}
       `,
       values,
@@ -254,19 +423,114 @@ export class SalesRepository {
       return null;
     }
 
-    return this.getSaleWithItems(this.databaseService, this.mapSale(sale));
+    const detail = await this.getSaleWithItems(
+      this.databaseService,
+      this.mapSale(sale),
+    );
+    return { ...detail, customer_name: sale.customer_name ?? null };
+  }
+
+  async isFullyPaidForBusiness(
+    id: number,
+    businessId: number,
+    executor: QueryExecutor = this.databaseService,
+  ): Promise<boolean> {
+    const result = await executor.query<{ paid: boolean }>(
+      `SELECT s.status = 'COMPLETED' AND s.total_amount > 0
+         AND s.total_amount <= (
+           SELECT COALESCE(SUM(p.amount), 0)
+           FROM payment p
+           WHERE p.sale_id = s.id AND p.status = 'COMPLETED'
+         ) AS paid
+       FROM sale s
+       WHERE s.id = $1 AND s.business_id = $2`,
+      [id, businessId],
+    );
+    return result.rows[0]?.paid === true;
+  }
+
+  async lockForLoyaltySync(
+    client: PoolClient,
+    id: number,
+    businessId: number,
+    allowedBranchIds: number[],
+  ): Promise<Sale | null> {
+    const result = await client.query<SaleRow>(
+      `SELECT s.* FROM sale s
+       JOIN branch b ON b.id = s.branch_id AND b.business_id = s.business_id
+       WHERE s.id = $1 AND s.business_id = $2
+         AND s.branch_id = ANY($3::bigint[])
+       FOR UPDATE OF s`,
+      [id, businessId, allowedBranchIds],
+    );
+    return result.rows[0] ? this.mapSale(result.rows[0]) : null;
+  }
+
+  async upsertLoyaltyCustomer(
+    client: PoolClient,
+    businessId: number,
+    customer: LoyaltyCustomerSyncInput,
+  ): Promise<string> {
+    const result = await client.query<{ id: string }>(
+      `INSERT INTO customer (business_id, external_reference, name, phone, email)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (business_id, external_reference) DO UPDATE
+       SET name = EXCLUDED.name, phone = EXCLUDED.phone,
+           email = EXCLUDED.email, updated_at = NOW()
+       RETURNING id::text`,
+      [
+        businessId,
+        customer.external_reference,
+        customer.name,
+        customer.phone,
+        customer.email,
+      ],
+    );
+    return result.rows[0].id;
+  }
+
+  async attachLoyaltyCustomer(
+    client: PoolClient,
+    id: number,
+    businessId: number,
+    customerId: string,
+  ): Promise<boolean> {
+    const result = await client.query(
+      `UPDATE sale SET customer_id = $3, updated_at = NOW()
+       WHERE id = $1 AND business_id = $2
+         AND (customer_id IS NULL OR customer_id = $3)`,
+      [id, businessId, customerId],
+    );
+    return result.rowCount === 1;
   }
 
   async findAllForBusiness(
     businessId: number,
     accessFilter?: SaleAccessFilter,
     pagination: SalePagination = { limit: 10, offset: 0 },
+    filters: SalesListFilter = {},
   ): Promise<SalePage> {
     // Empezamos por el negocio autorizado para no exponer ventas de otro tenant.
     const values: unknown[] = [businessId];
     const conditions = ['s.business_id = $1'];
     // Agregamos las restricciones de sucursal o de ventas propias cuando corresponda.
     this.applyAccessFilter(conditions, values, accessFilter);
+
+    for (const [value, column, operator] of [
+      [filters.from, 'created_at', '>='],
+      [filters.to, 'created_at', '<'],
+      [filters.minAmount, 'total_amount', '>='],
+      [filters.maxAmount, 'total_amount', '<='],
+      [filters.status, 'status', '='],
+      [filters.branchId, 'branch_id', '='],
+    ] as const) {
+      if (value === undefined) continue;
+      values.push(value);
+      conditions.push(`s.${column} ${operator} $${values.length}`);
+    }
+    const sortColumn =
+      filters.sortBy === 'total_amount' ? 's.total_amount' : 's.created_at';
+    const direction = filters.order === 'asc' ? 'ASC' : 'DESC';
 
     const countResult = await this.databaseService.query<{ total: string }>(
       `
@@ -282,13 +546,17 @@ export class SalesRepository {
       SaleRow & { created_by_user_name: string | null }
     >(
       `
-        SELECT s.*, u.name AS created_by_user_name
+        SELECT s.*, u.name AS created_by_user_name, (
+          SELECT MIN(o.accredited_at)
+          FROM payment p JOIN mercadopago_orders o ON o.id = p.mercadopago_order_id
+          WHERE p.sale_id = s.id AND o.business_id = s.business_id
+        ) AS accredited_at
         FROM sale s
         LEFT JOIN app_user u
           ON u.id = s.created_by
           AND (u.business_id = s.business_id OR u.business_id IS NULL)
         WHERE ${conditions.join('\n          AND ')}
-        ORDER BY s.created_at DESC, s.id DESC
+        ORDER BY ${sortColumn} ${direction}, s.id ${direction}
         LIMIT $${pageValues.length - 1}
         OFFSET $${pageValues.length}
       `,
@@ -418,6 +686,7 @@ export class SalesRepository {
   async findProductsForSale(
     productIds: number[],
     businessId: number,
+    activeOnly = false,
   ): Promise<SaleProductPrice[]> {
     const result = await this.databaseService.query<{
       id: number | string;
@@ -428,6 +697,7 @@ export class SalesRepository {
         FROM product
         WHERE business_id = $1
           AND id = ANY($2::bigint[])
+          ${activeOnly ? "AND status = 'ACTIVE'" : ''}
       `,
       [businessId, productIds],
     );
@@ -477,8 +747,17 @@ export class SalesRepository {
   }
 
   private mapSale(row: SaleRow): Sale {
+    const detectedAt = row.cart_detected_at ?? null;
+    const accreditedAt = row.accredited_at ?? null;
+    const elapsed =
+      detectedAt && accreditedAt
+        ? (accreditedAt.getTime() - detectedAt.getTime()) / 1000
+        : null;
     return {
       ...row,
+      cart_detected_at: detectedAt,
+      accredited_at: accreditedAt,
+      duration_seconds: elapsed !== null && elapsed >= 0 ? elapsed : null,
       subtotal: Number(row.subtotal),
       discount_amount: Number(row.discount_amount),
       total_amount: Number(row.total_amount),

@@ -12,6 +12,9 @@ export class Sale {
   notes!: string | null;
   created_by!: number;
   created_at!: Date;
+  cart_detected_at!: Date | null;
+  accredited_at!: Date | null;
+  duration_seconds!: number | null;
   updated_at!: Date;
   items!: SaleItem[];
 }

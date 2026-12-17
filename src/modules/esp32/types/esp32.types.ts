@@ -38,6 +38,7 @@ export interface SingleTagReadResult {
 }
 
 export interface RfidFlowResult {
+  cart_detected_at?: Date;
   epcs: string[];
   total: number;
   door: 'open' | 'closed';
@@ -72,6 +73,7 @@ export type SensorStreamEvent =
   | { type: 'hardwareError'; data: { message: string } };
 
 export interface RfidProductFlowResult {
+  cart_detected_at?: Date;
   products: Array<{ epc: string; product: Product | null }>;
   total: number;
   door: RfidFlowResult['door'];

@@ -2,6 +2,7 @@ import { AuthorizationScopeService } from '../../auth/authorization-scope.servic
 import { User } from '../../users/entities/user.entity';
 import { CustomersRepository } from '../customers.repository';
 import { CustomersService } from '../customers.service';
+import { LuggoClubService } from '../../luggo-club/luggo-club.service';
 
 const user = {
   authorization: {
@@ -22,6 +23,7 @@ describe('CustomersService without booking data', () => {
   const service = new CustomersService(
     repository as unknown as CustomersRepository,
     new AuthorizationScopeService(),
+    { getCustomerPoints: jest.fn() } as unknown as LuggoClubService,
   );
   beforeEach(() => jest.resetAllMocks());
 
@@ -40,6 +42,7 @@ describe('CustomersService without booking data', () => {
     await expect(service.findOneForBusiness(3, user)).resolves.toEqual({
       id: 3,
       business_id: 10,
+      balance: null,
     });
     expect(repository.findByIdForBusiness).toHaveBeenCalledWith(3, 10);
   });

@@ -1,3 +1,8 @@
+import {
+  BadRequestException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+
 export interface LocalDateParts {
   year: number;
   month: number;
@@ -200,4 +205,81 @@ function getZonedParts(date: Date, timeZone: string) {
 
 function pad(value: number, size = 2): string {
   return String(value).padStart(size, '0');
+}
+
+// Shared calendar boundaries for analytics and sales lists. The last local day
+// is inclusive; SQL receives an exclusive UTC upper boundary.
+export function resolveCalendarRange(
+  query: { period?: string; date?: string; from?: string; to?: string },
+  configuredTimeZone: string,
+): {
+  from: Date;
+  to: Date;
+  timeZone: string;
+  granularity: 'hour' | 'day' | 'month';
+} {
+  // Node/ICU may return this legacy alias even for the modern IANA name.
+  // Some PostgreSQL installations only ship the modern name.
+  const timeZone =
+    configuredTimeZone === 'America/Cordoba'
+      ? 'America/Argentina/Cordoba'
+      : configuredTimeZone;
+  if (!isValidTimeZone(timeZone)) {
+    throw new ServiceUnavailableException(
+      'Invalid analytics timezone configuration',
+    );
+  }
+  const period = query.period ?? 'month';
+  if (!['day', 'week', 'month', 'custom'].includes(period)) {
+    throw new BadRequestException('period must be day, week, month or custom');
+  }
+  const parse = (value: unknown, name: string) => {
+    const parts = typeof value === 'string' ? parseDateOnly(value) : null;
+    if (!parts)
+      throw new BadRequestException(`${name} must be a valid YYYY-MM-DD date`);
+    return parts;
+  };
+  let start: LocalDateParts;
+  let end: LocalDateParts;
+  let granularity: 'hour' | 'day' | 'month';
+  if (period === 'custom') {
+    if (query.date !== undefined)
+      throw new BadRequestException('custom does not accept date');
+    start = parse(query.from, 'from');
+    const last = parse(query.to, 'to');
+    const days =
+      (Date.UTC(last.year, last.month - 1, last.day) -
+        Date.UTC(start.year, start.month - 1, start.day)) /
+        86400000 +
+      1;
+    if (days <= 0)
+      throw new BadRequestException('from must be on or before to');
+    end = addDays(last, 1);
+    granularity = days === 1 ? 'hour' : days <= 92 ? 'day' : 'month';
+  } else {
+    if (query.from !== undefined || query.to !== undefined) {
+      throw new BadRequestException('from and to require period=custom');
+    }
+    const date =
+      query.date === undefined
+        ? getLocalDateFromInstant(new Date(), timeZone)
+        : parse(query.date, 'date');
+    start = date;
+    end = addDays(date, 1);
+    granularity = period === 'day' ? 'hour' : 'day';
+    if (period === 'week') {
+      start = addDays(date, -((getDayOfWeek(date) + 6) % 7));
+      end = addDays(start, 7);
+    } else if (period === 'month') {
+      start = { ...date, day: 1 };
+      end = addDays({ year: date.year, month: date.month + 1, day: 1 }, 0);
+    }
+  }
+  const midnight = { hour: 0, minute: 0, second: 0 };
+  return {
+    from: zonedDateTimeToUtc(start, midnight, timeZone),
+    to: zonedDateTimeToUtc(end, midnight, timeZone),
+    timeZone,
+    granularity,
+  };
 }

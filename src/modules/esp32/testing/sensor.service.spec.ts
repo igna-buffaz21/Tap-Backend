@@ -25,6 +25,7 @@ describe('SensorService over the shared A5 protocol', () => {
   });
 
   it('confirms the full stable second and consumes each detection only once', async () => {
+    const detectedAt = new Date();
     expect(sensor.confirmed).toBe(false);
     expect(sensor.ready).toBe(false);
     receive(Buffer.from('a512010112', 'hex'));
@@ -34,7 +35,7 @@ describe('SensorService over the shared A5 protocol', () => {
     await jest.advanceTimersByTimeAsync(1);
     expect(sensor.confirmed).toBe(true);
     expect(sensor.ready).toBe(true);
-    sensor.consumeDetection();
+    expect(sensor.consumeDetection()).toEqual(detectedAt);
     expect(sensor.ready).toBe(false);
     expect(() => sensor.consumeDetection()).toThrow('detección estable');
     // Repetir el mismo estado no habilita nuevamente el flujo.
@@ -43,6 +44,26 @@ describe('SensorService over the shared A5 protocol', () => {
     receive(Buffer.from('a512010013a512010112', 'hex'));
     await jest.advanceTimersByTimeAsync(1000);
     expect(sensor.ready).toBe(true);
+  });
+
+  it('keeps the first timestamp across repeated frames and resets it after absence or disconnection', async () => {
+    const first = new Date();
+    receive(Buffer.from('a512010112', 'hex'));
+    await jest.advanceTimersByTimeAsync(1500);
+    receive(Buffer.from('a512010112', 'hex'));
+    expect(sensor.consumeDetection()).toEqual(first);
+    receive(Buffer.from('a512010013', 'hex'));
+    await jest.advanceTimersByTimeAsync(500);
+    const second = new Date();
+    receive(Buffer.from('a512010112', 'hex'));
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(sensor.consumeDetection()).toEqual(second);
+    serial.events.emit('disconnected');
+    await jest.advanceTimersByTimeAsync(500);
+    const third = new Date();
+    receive(Buffer.from('a512010112', 'hex'));
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(sensor.consumeDetection()).toEqual(third);
   });
 
   it('restarts confirmation on a brief absence and forgets readiness on disconnect', async () => {

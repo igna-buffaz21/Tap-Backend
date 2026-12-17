@@ -21,7 +21,11 @@ export class MercadoPagoRepository {
       `SELECT o.id, o.mercado_pago_order_id, o.requested_amount, o.accredited_amount,
          o.currency, o.status, o.status_detail, o.expires_at, o.accredited_at,
          s.id AS sale_id, p.id AS internal_payment_id,
-         s.status AS sale_status, p.status AS payment_status
+         s.status AS sale_status, p.status AS payment_status,
+         s.cart_detected_at,
+         CASE WHEN o.accredited_at >= s.cart_detected_at THEN
+           EXTRACT(EPOCH FROM (o.accredited_at - s.cart_detected_at))::float8
+         END AS duration_seconds
        FROM mercadopago_orders o
        LEFT JOIN (payment p JOIN sale s ON s.id=p.sale_id AND s.business_id=$1)
          ON p.mercadopago_order_id=o.id

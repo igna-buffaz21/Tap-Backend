@@ -12,10 +12,12 @@ describe('RFID payment reconciliation', () => {
     findRfidCheckout: jest.fn(),
     setProviderPaymentStatus: jest.fn(),
     withTransaction: jest.fn(),
+    createRfidPayment: jest.fn(),
   };
   const sales = {
     completePaidCheckout: jest.fn(),
     cancelUnpaidCheckout: jest.fn(),
+    createPendingCheckout: jest.fn(),
   };
   const service = new PaymentsService(
     repository as unknown as PaymentsRepository,
@@ -35,6 +37,9 @@ describe('RFID payment reconciliation', () => {
   beforeEach(() => {
     jest.resetAllMocks();
     checkout = {
+      cart_detected_at: null,
+      accredited_at: null,
+      duration_seconds: null,
       payment_id: 3,
       sale_id: 4,
       branch_id: 2,
@@ -58,6 +63,32 @@ describe('RFID payment reconciliation', () => {
         checkout.payment_status = status;
       },
     );
+  });
+
+  it('prepares a sale and pending payment without RFID tags through the existing workflow', async () => {
+    const sale = {
+      branch_id: 2,
+      customer_id: null,
+      discount_amount: 0,
+      notes: null,
+      items: [{ product_id: 12, quantity: 2, unit_price: 500, subtotal: 1000 }],
+    };
+    repository.findRfidCheckout.mockResolvedValueOnce(null);
+    sales.createPendingCheckout.mockResolvedValue({ id: 4 });
+    await service.prepareRfidCheckout(client, order, sale, 7, true);
+    expect(sales.createPendingCheckout).toHaveBeenCalledWith(
+      client,
+      1,
+      7,
+      sale,
+    );
+    expect(repository.createRfidPayment).toHaveBeenCalledWith(
+      client,
+      1,
+      4,
+      order.id,
+    );
+    expect(repository.setProviderPaymentStatus).not.toHaveBeenCalled();
   });
 
   it('records one completed sale and payment for duplicate accredited notifications', async () => {

@@ -54,6 +54,7 @@ export class ProductIdentificationsService {
       })),
       total: epcs.length,
       door: flow.door,
+      ...(flow.cart_detected_at ? { cart_detected_at: flow.cart_detected_at } : {}),
     };
   }
 

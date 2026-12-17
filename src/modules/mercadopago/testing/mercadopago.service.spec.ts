@@ -132,6 +132,8 @@ describe('MercadoPagoService', () => {
     };
     streamStatus = {
       ...local,
+      cart_detected_at: null,
+      duration_seconds: null,
       status: 'created',
       status_detail: 'created',
       sale_id: '10',
@@ -444,6 +446,32 @@ describe('MercadoPagoService', () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
+  it('uses the provider update time when date_approved is absent and preserves it on retries', async () => {
+    markAccredited();
+    delete remote.transactions.payments[0].date_approved;
+    local.mercado_pago_order_id = remote.id;
+    await service.getOrder(id, user);
+    expect(local.accredited_at?.toISOString()).toBe('2026-11-26T13:01:00.000Z');
+    remote.last_updated_date = '2026-11-26T13:02:00.000Z';
+    await webhook();
+    expect(local.accredited_at?.toISOString()).toBe('2026-11-26T13:01:00.000Z');
+  });
+
+  it('fills a previously accredited order with a null timestamp when it is synchronized again', async () => {
+    markAccredited();
+    delete remote.transactions.payments[0].date_approved;
+    Object.assign(local, {
+      mercado_pago_order_id: remote.id,
+      mercado_pago_payment_id: remote.transactions.payments[0].id,
+      status: 'processed',
+      status_detail: 'accredited',
+      accredited_at: null,
+      provider_updated_at: new Date(remote.last_updated_date),
+    });
+    await service.getOrder(id, user);
+    expect(local.accredited_at?.toISOString()).toBe('2026-11-26T13:01:00.000Z');
+  });
+
   it('logs receipt and the committed API status without exposing credentials or the signature', async () => {
     markAccredited();
     await webhook();
@@ -752,6 +780,22 @@ describe('MercadoPagoService', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('does not reuse a manual checkout key for an RFID purchase', async () => {
+    repository.findByKey.mockResolvedValue(local);
+    sales.validateRfidCheckoutBranch.mockResolvedValue(2);
+    payments.getRfidCheckout.mockResolvedValue({
+      branch_id: 2,
+      created_by: 7,
+      items: [{ product_id: 12, quantity: 1, rfid_epcs: [] }],
+    });
+    const scan = jest.fn();
+    await expect(
+      service.createRfidCheckout(user, 2, key, scan),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(scan).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('does not acknowledge accreditation when recording the linked sale fails', async () => {
     markAccredited();
     payments.reconcileMercadoPago.mockRejectedValueOnce(
@@ -807,12 +851,20 @@ describe('MercadoPagoService', () => {
         accredited_amount: '1000.00',
         sale_status: 'COMPLETED',
         payment_status: 'COMPLETED',
+        cart_detected_at: new Date('2026-12-16T15:30:00.000Z'),
+        accredited_at: new Date('2026-12-16T15:30:42.500Z'),
+        duration_seconds: 42.5,
       });
       await jest.advanceTimersByTimeAsync(1000);
       expect(events).toHaveLength(2);
       expect(events[1]).toMatchObject({
         type: 'payment',
-        data: { checkout: { status: 'completed', success: true } },
+        data: {
+          cart_detected_at: new Date('2026-12-16T15:30:00.000Z'),
+          accredited_at: new Date('2026-12-16T15:30:42.500Z'),
+          duration_seconds: 42.5,
+          checkout: { status: 'completed', success: true },
+        },
       });
       await jest.advanceTimersByTimeAsync(1000);
       expect(events).toHaveLength(2);

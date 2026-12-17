@@ -4,12 +4,14 @@ import { Product } from '../../products/entities/product.entity';
 import type { User } from '../../users/entities/user.entity';
 import { SalesRepository } from '../sales.repository';
 import { SalesService } from '../sales.service';
+import { LuggoClubService } from '../../luggo-club/luggo-club.service';
 
 describe('SalesService RFID checkout', () => {
   const repository = { findProductsForSale: jest.fn() };
   const service = new SalesService(
     repository as unknown as SalesRepository,
     new AuthorizationScopeService(),
+    {} as LuggoClubService,
   );
   const user = { authorization: { userId: 7, businessId: 1 } } as User;
   const product = Object.assign(new Product(), {
@@ -27,9 +29,11 @@ describe('SalesService RFID checkout', () => {
   });
 
   it('ignores unidentified tags and charges only identified product units', async () => {
+    const detectedAt = new Date('2026-12-16T15:30:00.000Z');
     const result = await service.quoteRfidCheckout(
       2,
       {
+        cart_detected_at: detectedAt,
         products: [
           { epc: firstEpc, product },
           { epc: 'CAFEFFFFFFFF000000000001', product: null },
@@ -43,6 +47,7 @@ describe('SalesService RFID checkout', () => {
 
     expect(repository.findProductsForSale).toHaveBeenCalledWith([12], 1);
     expect(result.amount).toBe('200.00');
+    expect(result.sale.cart_detected_at).toEqual(detectedAt);
     expect(result.sale.items).toEqual([
       {
         product_id: 12,

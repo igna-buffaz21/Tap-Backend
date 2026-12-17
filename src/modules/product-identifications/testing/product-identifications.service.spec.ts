@@ -70,6 +70,7 @@ describe('ProductIdentificationsService', () => {
       const scan = jest
         .fn()
         .mockResolvedValue({
+          cart_detected_at: new Date('2026-12-16T15:30:00.000Z'),
           epcs: [epc, otherUnit, epc],
           total: 3,
           door: 'open',
@@ -77,6 +78,7 @@ describe('ProductIdentificationsService', () => {
       await expect(
         service.resolveRfidFlowForBusiness(user, scan),
       ).resolves.toEqual({
+        cart_detected_at: new Date('2026-12-16T15:30:00.000Z'),
         products: [
           { epc, product },
           { epc: otherUnit, product },
