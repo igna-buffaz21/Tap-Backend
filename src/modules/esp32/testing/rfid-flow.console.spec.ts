@@ -112,7 +112,7 @@ describe('RFID automated flow console', () => {
     await jest.advanceTimersByTimeAsync(1);
     expect(door.close).toHaveBeenCalledTimes(1);
     expect(reader.selectAntenna).toHaveBeenCalledWith(4);
-    await jest.advanceTimersByTimeAsync(4999);
+    await jest.advanceTimersByTimeAsync(5999);
     expect(door.open).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(1);
     expect(door.open).toHaveBeenCalledTimes(3);
@@ -145,7 +145,7 @@ describe('RFID automated flow console', () => {
     const { terminal, finished } = run();
     await jest.advanceTimersByTimeAsync(0);
     detect(true);
-    await jest.advanceTimersByTimeAsync(9000);
+    await jest.advanceTimersByTimeAsync(10_000);
     expect(door.open).toHaveBeenCalledTimes(3);
     await jest.advanceTimersByTimeAsync(20_000);
     expect(door.close).toHaveBeenCalledTimes(1);

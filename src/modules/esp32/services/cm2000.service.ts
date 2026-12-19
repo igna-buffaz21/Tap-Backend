@@ -405,7 +405,7 @@ export class Cm2000Service implements OnModuleDestroy {
       progress({ stage: 'reading' });
       await this.selectAntenna(4);
       flow.signal.throwIfAborted();
-      readingUntil = performance.now() + 5000;
+      readingUntil = performance.now() + 6000;
       while (performance.now() < readingUntil) {
         flow.signal.throwIfAborted();
         // Finish the round before reopening, even if the reading window ends.

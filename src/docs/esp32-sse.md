@@ -68,7 +68,7 @@ Para habilitar otra detección debe recibirse ausencia y luego nueva presencia.
 Un fallo de un flujo ya aceptado también consume esa detección: retirar y
 volver a colocar el objeto permite iniciar otra.
 
-El POST espera 3 segundos, cierra, lee RFID durante 5 segundos (terminando la
+El POST espera 3 segundos, cierra, lee RFID durante 6 segundos (terminando la
 ronda pendiente), reabre y responde con el contrato existente:
 
 ```json

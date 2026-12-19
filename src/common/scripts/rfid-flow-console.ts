@@ -53,7 +53,7 @@ export async function runRfidFlowConsole(
           break;
         case 'reopening':
           console.log('\n===== INFORME DE LECTURA RFID =====\n');
-          console.log('Duración de lectura: 5 segundos');
+          console.log('Duración de lectura: 6 segundos');
           console.log(`Total de EPC únicos: ${progress.epcs.length}\n`);
           console.log('EPC detectados:');
           progress.epcs.forEach((epc, index) =>

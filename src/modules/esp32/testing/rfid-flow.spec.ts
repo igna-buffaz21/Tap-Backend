@@ -135,7 +135,9 @@ describe('RFID flow endpoint', () => {
     expect(door.close).toHaveBeenCalledTimes(1);
     expect(reader.selectAntenna).toHaveBeenCalledWith(4);
     reader.events.emit('tag', { ...tag, epc: 'SECOND' });
-    await jest.advanceTimersByTimeAsync(5000);
+    await jest.advanceTimersByTimeAsync(5999);
+    expect(door.open).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
     expect(door.open).toHaveBeenCalledTimes(2);
     expect(completed).toBe(false);
     confirmOpening();
@@ -158,7 +160,7 @@ describe('RFID flow endpoint', () => {
       sensorTriggered: true,
       checkoutKey: '22222222-2222-4222-8222-222222222222',
     });
-    await jest.advanceTimersByTimeAsync(8500);
+    await jest.advanceTimersByTimeAsync(9500);
     await expect(finished).resolves.toMatchObject({
       door: 'closed',
       cart_detected_at: detectedAt,
@@ -216,7 +218,7 @@ describe('RFID flow endpoint', () => {
           payment_order: { id: 'local-order' },
         } as Awaited<ReturnType<MercadoPagoService['createRfidCheckout']>>;
       });
-      await jest.advanceTimersByTimeAsync(8500);
+      await jest.advanceTimersByTimeAsync(9500);
       await finished;
       expect(door.open).toHaveBeenCalledTimes(1);
       updates.next({
@@ -271,7 +273,7 @@ describe('RFID flow endpoint', () => {
     const assertion = expect(result).rejects.toMatchObject({
       response: { code: 'RFID_CHECKOUT_ERROR', door: 'open' },
     });
-    await jest.advanceTimersByTimeAsync(8500);
+    await jest.advanceTimersByTimeAsync(9500);
     await assertion;
     expect(mp.cancelRfidCheckout).toHaveBeenCalledWith(key, user);
     expect(door.open).toHaveBeenCalledTimes(2);
@@ -320,7 +322,7 @@ describe('RFID flow endpoint', () => {
         door: 'open',
       },
     });
-    await jest.advanceTimersByTimeAsync(8500);
+    await jest.advanceTimersByTimeAsync(9500);
     await assertion;
     expect(front).toHaveBeenLastCalledWith(
       expect.objectContaining({ stage: 'error', message: reason, door: 'open' }),
@@ -368,7 +370,7 @@ describe('RFID flow endpoint', () => {
       ready: false,
       busy: true,
     });
-    await jest.advanceTimersByTimeAsync(8000);
+    await jest.advanceTimersByTimeAsync(9000);
     await finished;
     await expect(controller.getSensorStatus()).resolves.toEqual({
       detected: true,
@@ -419,7 +421,7 @@ describe('RFID flow endpoint', () => {
     expect(reader.selectAntenna).not.toHaveBeenCalled();
     expect(reader.inventory).not.toHaveBeenCalled();
     confirmClosing();
-    await jest.advanceTimersByTimeAsync(5000);
+    await jest.advanceTimersByTimeAsync(6000);
     await finished;
   });
 
@@ -434,7 +436,7 @@ describe('RFID flow endpoint', () => {
     );
     expect(reader.stopAllOperations).toHaveBeenCalledTimes(1);
     expect(door.open).toHaveBeenCalledTimes(1);
-    await jest.advanceTimersByTimeAsync(8000);
+    await jest.advanceTimersByTimeAsync(9000);
     await finished;
   });
 
